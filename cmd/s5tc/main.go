@@ -26,6 +26,14 @@ func main() {
 		log.Fatalf("load config failed %s: %v", *confPath, err)
 	}
 
+	go func() {
+		if err := tunnel.ProbeServer(cfg.ServerAddr, cfg.TLSVerify); err != nil {
+			log.Printf("startup server probe failed %s: %v", cfg.ServerAddr, err)
+			return
+		}
+		log.Printf("startup server probe ok: %s", cfg.ServerAddr)
+	}()
+
 	var wg sync.WaitGroup
 	if cfg.LocalAddr != "" {
 		wg.Add(1)

@@ -58,6 +58,67 @@ func ConnectServerWithTLS(addr string, tlsVerify bool) (net.Conn, error) {
 	return tlsConn, nil
 }
 
+var ErrServerRejected = errors.New("server rejected connection")
+
+type TunnelErrorKind int
+
+const (
+	TunnelStatusOK TunnelErrorKind = iota
+	TunnelErrAuth
+	TunnelErrCert
+	TunnelErrTLSHandshake
+	TunnelErrTimeout
+	TunnelErrConnect
+)
+
+// ProbeServer 对服务端执行一次 TCP 与 TLS 握手连通性探测。
+// ProbeServer performs a single TCP and TLS handshake connectivity probe to the server.
+func ProbeServer(serverAddr string, tlsVerify bool) error {
+	conn, err := ConnectServerWithTLS(serverAddr, tlsVerify)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// ClassifyTunnelError 将服务端连接错误归类为状态枚举。
+// ClassifyTunnelError classifies a server connection error into a status enum.
+func ClassifyTunnelError(err error) TunnelErrorKind {
+	if err == nil {
+		return TunnelStatusOK
+	}
+	if errors.Is(err, ErrServerRejected) {
+		return TunnelErrAuth
+	}
+
+	var certVerifyErr *tls.CertificateVerificationError
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalidErr x509.CertificateInvalidError
+	var sysRootsErr x509.SystemRootsError
+	if errors.As(err, &certVerifyErr) ||
+		errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &sysRootsErr) {
+		return TunnelErrCert
+	}
+
+	var recordHeaderErr tls.RecordHeaderError
+	var alertErr tls.AlertError
+	if errors.As(err, &recordHeaderErr) || errors.As(err, &alertErr) {
+		return TunnelErrTLSHandshake
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return TunnelErrTimeout
+	}
+
+	return TunnelErrConnect
+}
+
 // NewClientTLSConfig 创建客户端 TLS 配置，支持按需启用服务端证书校验。
 // NewClientTLSConfig creates a client TLS configuration with optional server certificate verification.
 func NewClientTLSConfig(serverAddr string, tlsVerify bool) *tls.Config {

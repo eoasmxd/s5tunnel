@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -34,18 +35,18 @@ func main() {
 
 	exePath, err := os.Executable()
 	if err != nil {
-		showErrorBox("S5Tunnel 错误", fmt.Sprintf("获取程序路径失败: %v", err))
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errGetExePath, err))
 		return
 	}
 	exeDir := filepath.Dir(exePath)
 	if err := os.Chdir(exeDir); err != nil {
-		showErrorBox("S5Tunnel 错误", fmt.Sprintf("切换工作目录失败: %v", err))
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errChdir, err))
 		return
 	}
 
 	mutexHandle, alreadyRunning := acquireSingleInstanceMutex(exeDir)
 	if alreadyRunning {
-		showErrorBox("S5Tunnel", "当前目录下已有一个 S5Tunnel 实例正在运行，请查看系统托盘。")
+		showErrorBox("S5Tunnel", ui.alreadyRunning)
 		return
 	}
 	if mutexHandle != 0 {
@@ -54,16 +55,48 @@ func main() {
 
 	cfg, err := tunnel.LoadClientConfig(configFileName)
 	if err != nil {
-		showErrorBox("S5Tunnel 错误", fmt.Sprintf("读取配置文件 %s 失败: %v", configFileName, err))
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errLoadConfig, configFileName, err))
 		return
 	}
 	if cfg.LocalAddr == "" {
 		cfg.LocalAddr = "127.0.0.1:1080"
 	}
 
+	var (
+		statusMu     sync.Mutex
+		tray         *trayApp
+		currentMode  proxyMode
+		connStatus   = ui.statusChecking
+		balloonShown bool
+	)
+	reportStatus := func(err error) {
+		shortStatus, detail := ui.tunnelStatus(tunnel.ClassifyTunnelError(err))
+
+		statusMu.Lock()
+		mode := currentMode
+		t := tray
+		connStatus = shortStatus
+		shouldNotify := err != nil && !balloonShown && t != nil
+		if shouldNotify {
+			balloonShown = true
+		}
+		statusMu.Unlock()
+
+		if t == nil {
+			return
+		}
+		tip := formatTrayTip(mode, cfg, shortStatus)
+		if shouldNotify {
+			t.showBalloon(tip, ui.balloonTitle, detail)
+		} else {
+			t.updateTip(tip)
+		}
+	}
+	cfg.OnTunnelStatus = reportStatus
+
 	ln, err := net.Listen("tcp", cfg.LocalAddr)
 	if err != nil {
-		showErrorBox("S5Tunnel 错误", fmt.Sprintf("本地端口监听失败 %s: %v", cfg.LocalAddr, err))
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errListen, cfg.LocalAddr, err))
 		return
 	}
 	defer ln.Close()
@@ -92,24 +125,35 @@ func main() {
 		return sysProxy.apply(mode, proxyEndpoint, pacURL)
 	}
 
-	currentMode := resolveInitialMode(tunnel.HasPACFile(cfg), stateFileName)
+	statusMu.Lock()
+	currentMode = resolveInitialMode(tunnel.HasPACFile(cfg), stateFileName)
 	if err := applyMode(currentMode); err != nil {
-		showErrorBox("S5Tunnel 错误", fmt.Sprintf("设置系统代理失败: %v", err))
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSetSysProxy, err))
 		currentMode = modeDisabled
 	}
+	initMode := currentMode
+	initStatus := connStatus
+	statusMu.Unlock()
 
-	var tray *trayApp
 	onModeChange := func(next proxyMode) proxyMode {
 		if err := applyMode(next); err != nil {
-			showErrorBox("S5Tunnel 错误", fmt.Sprintf("切换系统代理失败: %v", err))
-			return currentMode
+			showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSwitchProxy, err))
+			statusMu.Lock()
+			mode := currentMode
+			statusMu.Unlock()
+			return mode
 		}
+		statusMu.Lock()
 		currentMode = next
-		_ = saveProxyMode(stateFileName, currentMode)
-		if tray != nil {
-			tray.updateState(currentMode, formatTrayTip(currentMode, cfg))
+		status := connStatus
+		t := tray
+		statusMu.Unlock()
+
+		_ = saveProxyMode(stateFileName, next)
+		if t != nil {
+			t.updateState(next, formatTrayTip(next, cfg, status))
 		}
-		return currentMode
+		return next
 	}
 
 	onExit := func() {
@@ -117,16 +161,24 @@ func main() {
 		_ = ln.Close()
 	}
 
-	tray, err = newTrayApp(currentMode, formatTrayTip(currentMode, cfg), func() bool {
+	createdTray, err := newTrayApp(initMode, formatTrayTip(initMode, cfg, initStatus), func() bool {
 		return tunnel.HasPACFile(cfg)
 	}, onModeChange, onExit)
 	if err != nil {
 		onExit()
-		showErrorBox("S5Tunnel 错误", fmt.Sprintf("初始化系统托盘失败: %v", err))
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errInitTray, err))
 		return
 	}
 
-	tray.run()
+	statusMu.Lock()
+	tray = createdTray
+	statusMu.Unlock()
+
+	go func() {
+		reportStatus(tunnel.ProbeServer(cfg.ServerAddr, cfg.TLSVerify))
+	}()
+
+	createdTray.run()
 }
 
 func acquireSingleInstanceMutex(dir string) (uintptr, bool) {
@@ -148,16 +200,16 @@ func acquireSingleInstanceMutex(dir string) (uintptr, bool) {
 	return handle, false
 }
 
-func formatTrayTip(mode proxyMode, cfg tunnel.ClientConfig) string {
+func formatTrayTip(mode proxyMode, cfg tunnel.ClientConfig, status string) string {
 	var modeName string
 	switch mode {
 	case modeGlobal:
-		modeName = "全局"
+		modeName = ui.modeGlobal
 	case modePAC:
-		modeName = "PAC"
+		modeName = ui.modePAC
 	default:
-		modeName = "已禁用"
+		modeName = ui.modeDisabled
 	}
-	return fmt.Sprintf("S5Tunnel %s (%s)\n本地: %s\n服务端: %s", tunnel.Version(), modeName, cfg.LocalAddr, cfg.ServerAddr)
+	return fmt.Sprintf(ui.tipFormat, tunnel.Version(), modeName, cfg.LocalAddr, cfg.ServerAddr, status)
 }
 

@@ -14,14 +14,19 @@ import (
 )
 
 const (
-	socksVersion   = 5
-	cmdConnect     = 1
-	atypIPv4       = 1
-	atypDomainName = 3
-	atypIPv6       = 4
+	socks4Version       = 4
+	socks5Version       = 5
+	cmdConnect          = 1
+	atypIPv4            = 1
+	atypDomainName      = 3
+	atypIPv6            = 4
+	socks4ReplyGranted  = 90
+	socks4ReplyRejected = 91
+	maxSocks4StringLen  = 255
 )
 
-// HandleMixedProxy 在单端口同时处理 SOCKS5、HTTP/HTTPS 代理与本地 PAC 请求。
+// HandleMixedProxy 在单端口同时处理 SOCKS4/SOCKS4a、SOCKS5、HTTP/HTTPS 代理与本地 PAC 请求。
+// HandleMixedProxy handles SOCKS4/SOCKS4a, SOCKS5, HTTP/HTTPS proxy, and local PAC requests on a single port.
 func HandleMixedProxy(conn net.Conn, cfg ClientConfig) {
 	defer conn.Close()
 
@@ -31,7 +36,17 @@ func HandleMixedProxy(conn net.Conn, cfg ClientConfig) {
 		return
 	}
 
-	if first[0] == socksVersion {
+	if first[0] == socks4Version {
+		target, err := socks4Handshake(br, conn)
+		if err != nil {
+			log.Printf("socks4 handshake failed: %v", err)
+			return
+		}
+		ForwardTarget(NewBufConn(conn, br), target, cfg)
+		return
+	}
+
+	if first[0] == socks5Version {
 		bufConn := NewBufConn(conn, br)
 		target, err := socks5Handshake(bufConn)
 		if err != nil {
@@ -137,7 +152,9 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
 	tlsConn, err := ConnectServerWithTLS(cfg.ServerAddr, cfg.TLSVerify)
 	if err != nil {
-		return nil, fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
+		wrapped := fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
+		reportTunnelStatus(cfg, wrapped)
+		return nil, wrapped
 	}
 
 	ts := time.Now().Unix()
@@ -160,10 +177,19 @@ func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		tlsConn.Close()
-		return nil, fmt.Errorf("server rejected connection %s: HTTP %d", target, resp.StatusCode)
+		wrapped := fmt.Errorf("%w %s: HTTP %d", ErrServerRejected, target, resp.StatusCode)
+		reportTunnelStatus(cfg, wrapped)
+		return nil, wrapped
 	}
 
+	reportTunnelStatus(cfg, nil)
 	return NewBufConn(tlsConn, br), nil
+}
+
+func reportTunnelStatus(cfg ClientConfig, err error) {
+	if cfg.OnTunnelStatus != nil {
+		cfg.OnTunnelStatus(err)
+	}
 }
 
 func normalizeHostPort(host, defaultPort string) string {
@@ -185,15 +211,15 @@ func socks5Handshake(rw io.ReadWriter) (string, error) {
 	if _, err := io.ReadFull(rw, header[:2]); err != nil {
 		return "", err
 	}
-	if header[0] != socksVersion {
-		return "", errors.New("unsupported SOCKS version")
+	if header[0] != socks5Version {
+		return "", errors.New("unsupported SOCKS5 version")
 	}
 
 	methods := make([]byte, header[1])
 	if _, err := io.ReadFull(rw, methods); err != nil {
 		return "", err
 	}
-	if _, err := rw.Write([]byte{socksVersion, 0}); err != nil {
+	if _, err := rw.Write([]byte{socks5Version, 0}); err != nil {
 		return "", err
 	}
 
@@ -207,11 +233,11 @@ func socks5Handshake(rw io.ReadWriter) (string, error) {
 	}
 
 	if cmd != cmdConnect {
-		_, _ = rw.Write([]byte{socksVersion, 7, 0, 1, 0, 0, 0, 0, 0, 0})
-		return "", errors.New("SOCKS command not supported")
+		_, _ = rw.Write([]byte{socks5Version, 7, 0, 1, 0, 0, 0, 0, 0, 0})
+		return "", errors.New("SOCKS5 command not supported")
 	}
 
-	if _, err := rw.Write([]byte{socksVersion, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+	if _, err := rw.Write([]byte{socks5Version, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -257,5 +283,64 @@ func readSocks5Addr(r io.Reader) (string, error) {
 	}
 	port := strconv.Itoa((int(portBuf[0]) << 8) | int(portBuf[1]))
 	return net.JoinHostPort(host, port), nil
+}
+
+func socks4Handshake(br *bufio.Reader, w io.Writer) (string, error) {
+	var header [8]byte
+	if _, err := io.ReadFull(br, header[:]); err != nil {
+		return "", err
+	}
+	if header[0] != socks4Version {
+		return "", errors.New("unsupported SOCKS4 version")
+	}
+
+	cmd := header[1]
+	port := (int(header[2]) << 8) | int(header[3])
+
+	if _, err := readSocks4String(br, maxSocks4StringLen); err != nil {
+		return "", err
+	}
+
+	var host string
+	if header[4] == 0 && header[5] == 0 && header[6] == 0 && header[7] != 0 {
+		domain, err := readSocks4String(br, maxSocks4StringLen)
+		if err != nil {
+			return "", err
+		}
+		host = domain
+	} else {
+		host = net.IP(header[4:8]).String()
+	}
+
+	if cmd != cmdConnect {
+		_, _ = w.Write([]byte{0, socks4ReplyRejected, 0, 0, 0, 0, 0, 0})
+		return "", errors.New("SOCKS4 command not supported")
+	}
+	if port == 0 || host == "" {
+		_, _ = w.Write([]byte{0, socks4ReplyRejected, 0, 0, 0, 0, 0, 0})
+		return "", errors.New("invalid SOCKS4 target address")
+	}
+
+	if _, err := w.Write([]byte{0, socks4ReplyGranted, 0, 0, 0, 0, 0, 0}); err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func readSocks4String(br *bufio.Reader, maxLen int) (string, error) {
+	buf := make([]byte, 0, 32)
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if b == 0 {
+			return string(buf), nil
+		}
+		if len(buf) >= maxLen {
+			return "", errors.New("SOCKS4 string field too long")
+		}
+		buf = append(buf, b)
+	}
 }
 

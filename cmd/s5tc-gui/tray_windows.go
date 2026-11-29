@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -31,6 +32,9 @@ const (
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+
+	niifWarning = 0x00000002
 
 	mfString    = 0x00000000
 	mfChecked   = 0x00000008
@@ -129,6 +133,7 @@ type notifyIconDataW struct {
 var activeTray *trayApp
 
 type trayApp struct {
+	mu                sync.Mutex
 	hwnd              uintptr
 	hIcon             uintptr
 	customIcon        bool
@@ -209,9 +214,47 @@ func (t *trayApp) run() {
 }
 
 func (t *trayApp) updateState(mode proxyMode, tip string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cleanedUp {
+		return
+	}
 	t.mode = mode
 	t.tip = tip
 	t.notifyIcon(nimModify)
+}
+
+func (t *trayApp) updateTip(tip string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cleanedUp || t.tip == tip {
+		return
+	}
+	t.tip = tip
+	t.notifyIcon(nimModify)
+}
+
+func (t *trayApp) showBalloon(tip, title, info string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cleanedUp {
+		return
+	}
+	t.tip = tip
+	nid := notifyIconDataW{
+		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:             t.hwnd,
+		uID:              1,
+		uFlags:           nifMessage | nifIcon | nifTip | nifInfo,
+		uCallbackMessage: wmTrayIcon,
+		hIcon:            t.hIcon,
+		dwInfoFlags:      niifWarning,
+	}
+	setUTF16Fixed(&nid.szTip, t.tip)
+	setUTF16Buf(nid.szInfoTitle[:], title)
+	setUTF16Buf(nid.szInfo[:], info)
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	runtime.KeepAlive(&nid)
 }
 
 func (t *trayApp) notifyIcon(action uint32) {
@@ -233,19 +276,23 @@ func (t *trayApp) pacEnabled() bool {
 }
 
 func (t *trayApp) showContextMenu() {
+	t.mu.Lock()
+	mode := t.mode
+	t.mu.Unlock()
+
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
 		return
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendMenuItem(hMenu, mfString|checkedFlag(t.mode == modeGlobal), menuIDGlobal, "全局模式")
+	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeGlobal), menuIDGlobal, ui.menuGlobal)
 	if t.pacEnabled() {
-		appendMenuItem(hMenu, mfString|checkedFlag(t.mode == modePAC), menuIDPAC, "PAC 模式")
+		appendMenuItem(hMenu, mfString|checkedFlag(mode == modePAC), menuIDPAC, ui.menuPAC)
 	}
-	appendMenuItem(hMenu, mfString|checkedFlag(t.mode == modeDisabled), menuIDDisabled, "禁用")
+	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeDisabled), menuIDDisabled, ui.menuDisabled)
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-	appendMenuItem(hMenu, mfString, menuIDQuit, "退出")
+	appendMenuItem(hMenu, mfString, menuIDQuit, ui.menuQuit)
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -263,14 +310,20 @@ func (t *trayApp) showContextMenu() {
 }
 
 func (t *trayApp) cleanup() {
+	t.mu.Lock()
 	if t.cleanedUp {
+		t.mu.Unlock()
 		return
 	}
 	t.cleanedUp = true
+	onExit := t.onExit
+	t.mu.Unlock()
 
-	if t.onExit != nil {
-		t.onExit()
+	if onExit != nil {
+		onExit()
 	}
+
+	t.mu.Lock()
 	nid := notifyIconDataW{
 		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
 		hWnd:   t.hwnd,
@@ -283,13 +336,18 @@ func (t *trayApp) cleanup() {
 		procDestroyIcon.Call(t.hIcon)
 		t.hIcon = 0
 	}
+	t.mu.Unlock()
 }
 
 func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	t := activeTray
 	if t != nil {
 		if t.taskbarCreatedMsg != 0 && msg == t.taskbarCreatedMsg {
-			t.notifyIcon(nimAdd)
+			t.mu.Lock()
+			if !t.cleanedUp {
+				t.notifyIcon(nimAdd)
+			}
+			t.mu.Unlock()
 			return 0
 		}
 
@@ -301,14 +359,21 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				return 0
 			}
 			if event == wmLButtonDblClk && t.onModeChange != nil {
+				t.mu.Lock()
+				curMode := t.mode
+				t.mu.Unlock()
+
 				next := modeGlobal
 				if t.pacEnabled() {
 					next = modePAC
 				}
-				if t.mode != modeDisabled {
+				if curMode != modeDisabled {
 					next = modeDisabled
 				}
-				t.mode = t.onModeChange(next)
+				newMode := t.onModeChange(next)
+				t.mu.Lock()
+				t.mode = newMode
+				t.mu.Unlock()
 				return 0
 			}
 		case wmCommand:
@@ -316,15 +381,24 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			switch cmdID {
 			case menuIDGlobal:
 				if t.onModeChange != nil {
-					t.mode = t.onModeChange(modeGlobal)
+					newMode := t.onModeChange(modeGlobal)
+					t.mu.Lock()
+					t.mode = newMode
+					t.mu.Unlock()
 				}
 			case menuIDPAC:
 				if t.onModeChange != nil {
-					t.mode = t.onModeChange(modePAC)
+					newMode := t.onModeChange(modePAC)
+					t.mu.Lock()
+					t.mode = newMode
+					t.mu.Unlock()
 				}
 			case menuIDDisabled:
 				if t.onModeChange != nil {
-					t.mode = t.onModeChange(modeDisabled)
+					newMode := t.onModeChange(modeDisabled)
+					t.mu.Lock()
+					t.mode = newMode
+					t.mu.Unlock()
 				}
 			case menuIDQuit:
 				t.cleanup()
@@ -441,6 +515,13 @@ func checkedFlag(checked bool) uint32 {
 }
 
 func setUTF16Fixed(dst *[128]uint16, s string) {
+	setUTF16Buf(dst[:], s)
+}
+
+func setUTF16Buf(dst []uint16, s string) {
+	if len(dst) == 0 {
+		return
+	}
 	u16, err := syscall.UTF16FromString(s)
 	if err != nil {
 		return
@@ -449,7 +530,7 @@ func setUTF16Fixed(dst *[128]uint16, s string) {
 	if n > len(dst) {
 		n = len(dst)
 	}
-	copy(dst[:], u16[:n])
+	copy(dst, u16[:n])
 	dst[len(dst)-1] = 0
 }
 
