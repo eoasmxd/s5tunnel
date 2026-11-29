@@ -62,10 +62,10 @@ local_port = 1080
   ```bash
   ./s5tc -c ./s5tc.ini
   ```
-  Provides SOCKS5, HTTP/HTTPS proxy, and the PAC endpoint (`http://127.0.0.1:1080/pac`, see [conf/pac.txt](conf/pac.txt)) on the same port.
+  Provides SOCKS4/SOCKS5, HTTP/HTTPS proxy, and PAC endpoints (`http://127.0.0.1:1080/pac`, `/pac/local`, `/pac/server`; see [conf/pac.ini](conf/pac.ini)) on the same port.
 
 - **S5Tunnel GUI (`s5tc-gui.exe`)**:
-  Place `s5tc-gui.exe` alongside `s5tc.ini` (and optional `pac.txt`), double-click to launch, and right-click the tray icon to switch proxy modes.
+  Place `s5tc-gui.exe` alongside `s5tc.ini` (and optional `pac.ini`), double-click to launch, and right-click the tray icon to switch proxy modes.
 
 ### 3. Docker Deployment
 
@@ -73,7 +73,7 @@ Separate lightweight images are provided for `S5Tunnel Server` and `S5Tunnel Cli
 
 #### S5Tunnel Server (`s5ts`)
 ```bash
-# Mount host config directory (containing s5ts.ini) to container /etc/s5tunnel
+# Mount host config directory (containing s5ts.ini and optional pac.ini) to container /etc/s5tunnel
 docker run -d \
   --name s5ts \
   --restart always \
@@ -84,7 +84,7 @@ docker run -d \
 
 #### S5Tunnel Client (`s5tc`)
 ```bash
-# Mount host config directory (containing s5tc.ini and optional pac.txt) to container /etc/s5tunnel
+# Mount host config directory (containing s5tc.ini and optional pac.ini) to container /etc/s5tunnel
 docker run -d \
   --name s5tc \
   --restart always \
@@ -117,35 +117,25 @@ When your home broadband has a public IP (paired with DDNS if dynamic), **only o
    local_addr = 127.0.0.1
    local_port = 1080
    ```
-3. **Laptop PAC Rules (`pac.txt`)** (keep `defaultAction = direct` so regular web traffic goes direct without consuming home upload bandwidth, and only your home subnet/domains enter the tunnel):
-   ```javascript
-   var proxy = typeof __PROXY__ !== 'undefined' ? __PROXY__ : 'PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:1080; DIRECT';
-   var direct = 'DIRECT';
+3. **Home or Laptop PAC Rules (`pac.ini`)** (you can place `pac.ini` centrally beside `s5ts.ini` on the server so clients fetch it automatically, and/or place a local `pac.ini` beside `s5tc.ini` for local exceptions such as conflicting LAN IPs):
+   ```ini
+   [default]
+   action = direct
 
-   // Default policy: regular traffic goes direct; only listed home networks/domains use S5Tunnel
-   var defaultAction = direct;
+   [proxy]
+   192.168.1.0/24
+   home.arpa
+   lan
 
-   var proxyNetworks = [
-       ['192.168.1.0', '255.255.255.0']
-   ];
-
-   var proxyDomains = [
-       'home.arpa',
-       'lan'
-   ];
-
-   // Optional: exclude conflicting local IPs when you are on another LAN using the same subnet
-   var directNetworks = [
-       // ['192.168.1.1', '255.255.255.255']
-   ];
-
-   var directDomains = [];
+   [direct]
+   # Optional: exclude conflicting local IPs when you are on another LAN using the same subnet
+   # 192.168.1.1
    ```
-   *(Use the full script template from [conf/pac.txt](conf/pac.txt) and adjust `proxyNetworks` / `proxyDomains` / `directNetworks` to match your home LAN.)*
+   *(See [conf/pac.ini](conf/pac.ini) and adjust the networks/domains to match your home LAN.)*
 
 4. **Enable Built-in System Proxy on Your Computer**:
-   - **Windows**: Double-click `S5Tunnel GUI` (`s5tc-gui.exe` with `s5tc.ini` and `pac.txt` beside it). It automatically enters **PAC Mode**.
-   - **macOS / Linux Desktop**: Start `S5Tunnel Client` (`./s5tc -c ./s5tc.ini`), then set your OS Network Settings automatic proxy configuration URL to `http://127.0.0.1:1080/pac`.
+   - **Windows**: Double-click `S5Tunnel GUI` (`s5tc-gui.exe` with `s5tc.ini` and optional `pac.ini` beside it). It enters **PAC Mode** by default (automatically merging server and local rules).
+   - **macOS / Linux Desktop**: Start `S5Tunnel Client` (`./s5tc -c ./s5tc.ini`), then set your OS Network Settings automatic proxy configuration URL to `http://127.0.0.1:1080/pac` (or `/pac/local`, `/pac/server`).
    - **Why PAC Mode instead of Global Mode?** In addition to saving home upload bandwidth on everyday internet traffic, Windows **Global Mode** bypasses `192.168.*` / `10.*` / `172.16.*`–`172.31.*` and `<local>` by default, which prevents private home IPs from entering the tunnel. **PAC Mode** handles internal subnets and hostnames cleanly.
 
 5. **Usage**: Open your browser directly to `http://192.168.1.100:8123` (Home Assistant) or `http://192.168.1.10:5000` (NAS) as if you were at home.
@@ -180,7 +170,7 @@ When your home broadband is behind CGNAT with no public IP, you do not need to c
    local_port = 3017
    remote_port = 3017
    ```
-4. **Laptop `S5Tunnel Client` Config (`s5tc.ini`)** (connects to the `S5Tunnel Server` entry exposed on the VPS, paired with the same `pac.txt` as Practice 1):
+4. **Laptop `S5Tunnel Client` Config (`s5tc.ini`)** (connects to the `S5Tunnel Server` entry exposed on the VPS, paired with the same `pac.ini` as Practice 1):
    ```ini
    [common]
    server_addr = your.vps.ip
@@ -284,12 +274,13 @@ local_port = 1080
 # redir_port = 1081
 ```
 
-### PAC Rules ([conf/pac.txt](conf/pac.txt))
+### PAC Rules ([conf/pac.ini](conf/pac.ini))
 
-`pac.txt` resides in the same directory as `s5tc.ini` and exposes three main groups of settings:
-- `defaultAction`: `direct` (default, only listed internal targets enter the tunnel) or `proxy` (all traffic enters the tunnel except direct lists).
-- `proxyNetworks` / `proxyDomains`: IPv4 CIDR/mask pairs and domain/hostname suffixes routed through S5Tunnel.
-- `directNetworks` / `directDomains`: Higher-priority direct exceptions (useful for excluding a conflicting local router IP such as `192.168.1.1`).
+`pac.ini` uses a simple sectioned format and can be placed beside `s5ts.ini` on the server (fetched once on startup) and/or beside `s5tc.ini` on the client:
+- `[default]`: Optional `action = direct` (default) or `action = proxy` for unmatched hosts (client overrides server).
+- `[proxy]`: One entry per line (IPv4, IPv4 CIDR, or domain suffix) routed through S5Tunnel.
+- `[direct]`: One entry per line routed directly, taking priority over `[proxy]` on the same side (local rules take priority over server rules).
+- Local client endpoints: `/pac` (merged server + local), `/pac/local` (local only), `/pac/server` (server only).
 
 ---
 

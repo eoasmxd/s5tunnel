@@ -71,17 +71,6 @@ const (
 	TunnelErrConnect
 )
 
-// ProbeServer 对服务端执行一次 TCP 与 TLS 握手连通性探测。
-// ProbeServer performs a single TCP and TLS handshake connectivity probe to the server.
-func ProbeServer(serverAddr string, tlsVerify bool) error {
-	conn, err := ConnectServerWithTLS(serverAddr, tlsVerify)
-	if err != nil {
-		return err
-	}
-	_ = conn.Close()
-	return nil
-}
-
 // ClassifyTunnelError 将服务端连接错误归类为状态枚举。
 // ClassifyTunnelError classifies a server connection error into a status enum.
 func ClassifyTunnelError(err error) TunnelErrorKind {

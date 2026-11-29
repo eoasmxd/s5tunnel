@@ -126,7 +126,8 @@ func main() {
 	}
 
 	statusMu.Lock()
-	currentMode = resolveInitialMode(tunnel.HasPACFile(cfg), stateFileName)
+	var hasSavedMode bool
+	currentMode, hasSavedMode = resolveInitialMode(stateFileName)
 	if err := applyMode(currentMode); err != nil {
 		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSetSysProxy, err))
 		currentMode = modeDisabled
@@ -162,7 +163,7 @@ func main() {
 	}
 
 	createdTray, err := newTrayApp(initMode, formatTrayTip(initMode, cfg, initStatus), func() bool {
-		return tunnel.HasPACFile(cfg)
+		return tunnel.HasPAC(cfg)
 	}, onModeChange, onExit)
 	if err != nil {
 		onExit()
@@ -175,7 +176,40 @@ func main() {
 	statusMu.Unlock()
 
 	go func() {
-		reportStatus(tunnel.ProbeServer(cfg.ServerAddr, cfg.TLSVerify))
+		_, err := tunnel.FetchServerPAC(cfg)
+		reportStatus(err)
+		if err != nil {
+			return
+		}
+
+		statusMu.Lock()
+		mode := currentMode
+		status := connStatus
+		t := tray
+		statusMu.Unlock()
+
+		if mode != modePAC {
+			return
+		}
+
+		if !tunnel.HasPAC(cfg) {
+			fallback := modeGlobal
+			if hasSavedMode {
+				fallback = modeDisabled
+			}
+			if applyErr := applyMode(fallback); applyErr == nil {
+				statusMu.Lock()
+				currentMode = fallback
+				status = connStatus
+				statusMu.Unlock()
+				if t != nil {
+					t.updateState(fallback, formatTrayTip(fallback, cfg, status))
+				}
+			}
+			return
+		}
+
+		_ = applyMode(modePAC)
 	}()
 
 	createdTray.run()

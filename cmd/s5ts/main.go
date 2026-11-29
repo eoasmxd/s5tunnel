@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -65,6 +66,16 @@ func handleServer(conn net.Conn, cfg tunnel.ServerConfig) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
+	if req.Method == http.MethodGet && req.URL.Path == "/pac" {
+		if !tunnel.CheckAuth(cfg.Token, req.Header.Get("X-Timestamp"), req.Header.Get("X-Auth")) {
+			log.Printf("auth failed: %s", conn.RemoteAddr())
+			tunnel.WriteHTTP404(conn)
+			return
+		}
+		handleServerPAC(conn, cfg)
+		return
+	}
+
 	if req.Method != http.MethodConnect || req.Host == "" {
 		tunnel.WriteHTTP404(conn)
 		return
@@ -92,5 +103,28 @@ func handleServer(conn net.Conn, cfg tunnel.ServerConfig) {
 	if err := tunnel.Relay(tunnel.NewBufConn(conn, br), targetConn); err != nil {
 		log.Printf("relay error: %v", err)
 	}
+}
+
+func handleServerPAC(conn net.Conn, cfg tunnel.ServerConfig) {
+	rules, err := tunnel.LoadPACFile(cfg.PACFile)
+	if err != nil {
+		log.Printf("load server pac failed %s: %v", cfg.PACFile, err)
+		const resp500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error"
+		_, _ = io.WriteString(conn, resp500)
+		return
+	}
+	body, err := json.Marshal(rules)
+	if err != nil {
+		log.Printf("marshal server pac failed: %v", err)
+		return
+	}
+	header := fmt.Sprintf(
+		"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		len(body),
+	)
+	if _, err := io.WriteString(conn, header); err != nil {
+		return
+	}
+	_, _ = conn.Write(body)
 }
 

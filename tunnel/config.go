@@ -18,6 +18,7 @@ type ClientConfig struct {
 	Token          string
 	TLSVerify      bool
 	PACFile        string
+	PACStore       *PACStore
 	OnTunnelStatus func(error)
 }
 
@@ -26,6 +27,7 @@ type ServerConfig struct {
 	Token       string
 	TLSCertFile string
 	TLSKeyFile  string
+	PACFile     string
 }
 
 func LoadClientConfig(path string) (ClientConfig, error) {
@@ -70,7 +72,8 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 		ServerAddr: net.JoinHostPort(serverHost, strconv.Itoa(serverPort)),
 		Token:      sec["token"],
 		TLSVerify:  tlsVerify,
-		PACFile:    filepath.Join(filepath.Dir(path), "pac.txt"),
+		PACFile:    filepath.Join(filepath.Dir(path), "pac.ini"),
+		PACStore:   NewPACStore(),
 	}
 	if cfg.LocalAddr == "" && cfg.RedirAddr == "" {
 		cfg.LocalAddr = "127.0.0.1:1080"
@@ -119,6 +122,7 @@ func LoadServerConfig(path string) (ServerConfig, error) {
 		Token:       sec["token"],
 		TLSCertFile: sec["tls_cert_file"],
 		TLSKeyFile:  sec["tls_key_file"],
+		PACFile:     filepath.Join(filepath.Dir(path), "pac.ini"),
 	}
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return ServerConfig{}, errors.New("tls_cert_file and tls_key_file must be set together")
