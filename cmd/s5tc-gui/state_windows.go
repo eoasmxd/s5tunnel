@@ -13,17 +13,11 @@ type guiState struct {
 	Mode string `json:"mode"`
 }
 
-func resolveInitialMode(hasPAC bool, statePath string) proxyMode {
+func resolveInitialMode(statePath string) (proxyMode, bool) {
 	if saved, ok := loadSavedProxyMode(statePath); ok {
-		if saved == modePAC && !hasPAC {
-			return modeDisabled
-		}
-		return saved
+		return saved, true
 	}
-	if hasPAC {
-		return modePAC
-	}
-	return modeGlobal
+	return modePAC, false
 }
 
 func loadSavedProxyMode(path string) (proxyMode, bool) {

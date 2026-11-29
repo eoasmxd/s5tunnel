@@ -65,10 +65,10 @@ local_port = 1080
   ```bash
   ./s5tc -c ./s5tc.ini
   ```
-  同端口同时提供 SOCKS5、HTTP/HTTPS 代理与 PAC 地址（`http://127.0.0.1:1080/pac`，规则文件见 [conf/pac.txt](conf/pac.txt)）。
+  同端口同时提供 SOCKS4/SOCKS5、HTTP/HTTPS 代理与 PAC 地址（`http://127.0.0.1:1080/pac`、`/pac/local`、`/pac/server`，规则文件见 [conf/pac.ini](conf/pac.ini)）。
 
 - **S5Tunnel GUI（`s5tc-gui.exe`）**：
-  将 `s5tc-gui.exe` 与 `s5tc.ini`（以及可选的 `pac.txt`）放在同一目录下双击运行，右键托盘图标即可切换代理模式。
+  将 `s5tc-gui.exe` 与 `s5tc.ini`（以及可选的 `pac.ini`）放在同一目录下双击运行，右键托盘图标即可切换代理模式。
 
 ### 3. Docker 部署
 
@@ -76,7 +76,7 @@ local_port = 1080
 
 #### S5Tunnel Server（`s5ts`）
 ```bash
-# 将宿主机配置目录（包含 s5ts.ini）挂载至容器 /etc/s5tunnel
+# 将宿主机配置目录（包含 s5ts.ini 及可选的 pac.ini）挂载至容器 /etc/s5tunnel
 docker run -d \
   --name s5ts \
   --restart always \
@@ -87,7 +87,7 @@ docker run -d \
 
 #### S5Tunnel Client（`s5tc`）
 ```bash
-# 将宿主机配置目录（包含 s5tc.ini 及可选的 pac.txt）挂载至容器 /etc/s5tunnel
+# 将宿主机配置目录（包含 s5tc.ini 及可选的 pac.ini）挂载至容器 /etc/s5tunnel
 docker run -d \
   --name s5tc \
   --restart always \
@@ -120,35 +120,25 @@ docker run -d \
    local_addr = 127.0.0.1
    local_port = 1080
    ```
-3. **随身电脑 PAC 规则（`pac.txt`）**（保持 `defaultAction = direct`，日常上网直连不绕家里上行带宽，只让命中家中内网的流量进入隧道）：
-   ```javascript
-   var proxy = typeof __PROXY__ !== 'undefined' ? __PROXY__ : 'PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:1080; DIRECT';
-   var direct = 'DIRECT';
+3. **集中或本地 PAC 规则（`pac.ini`）**（可直接把 `pac.ini` 放在服务端 `s5ts.ini` 同目录统一维护下发，也可在随身电脑 `s5tc.ini` 同目录放一份本地 `pac.ini` 用于补充本地冲突排除）：
+   ```ini
+   [default]
+   action = direct
 
-   // 默认策略：仅代理列表走隧道，其余公网流量直连
-   var defaultAction = direct;
+   [proxy]
+   192.168.1.0/24
+   home.arpa
+   lan
 
-   var proxyNetworks = [
-       ['192.168.1.0', '255.255.255.0']
-   ];
-
-   var proxyDomains = [
-       'home.arpa',
-       'lan'
-   ];
-
-   // 可选：当外部所在局域网与家中网段冲突时，排除本地路由器等冲突 IP
-   var directNetworks = [
-       // ['192.168.1.1', '255.255.255.255']
-   ];
-
-   var directDomains = [];
+   [direct]
+   # 可选：当外部所在局域网与家中网段冲突时，在客户端本地排除冲突路由器 IP
+   # 192.168.1.1
    ```
-   *（完整规则脚本请直接使用 [conf/pac.txt](conf/pac.txt)，按自家实际网段与内网域名调整即可。）*
+   *（规则示例见 [conf/pac.ini](conf/pac.ini)，按自家实际网段与内网域名调整即可。）*
 
 4. **电脑端配置内置 PROXY / PAC**：
-   - **Windows**：将 `S5Tunnel GUI`（`s5tc-gui.exe`）与 `s5tc.ini`、`pac.txt` 放在同一目录双击运行，自动启用 **PAC 模式**。
-   - **macOS / Linux 桌面**：启动 `S5Tunnel Client`（`./s5tc -c ./s5tc.ini`）后，在系统网络设置中将“自动代理配置（PAC）”地址设为 `http://127.0.0.1:1080/pac`。
+   - **Windows**：将 `S5Tunnel GUI`（`s5tc-gui.exe`）与 `s5tc.ini`（以及可选的 `pac.ini`）放在同一目录双击运行，默认启用 **PAC 模式**（自动融合服务端与本地规则）。
+   - **macOS / Linux 桌面**：启动 `S5Tunnel Client`（`./s5tc -c ./s5tc.ini`）后，在系统网络设置中将“自动代理配置（PAC）”地址设为 `http://127.0.0.1:1080/pac`（或 `/pac/local`、`/pac/server`）。
    - **为什么推荐 PAC 模式而不是全局模式？** 除了避免日常上网占用家中宽带上行带宽外，Windows 的 **全局模式** 默认会绕过 `192.168.*`、`10.*`、`172.16.*`～`172.31.*` 与 `<local>`，导致内网 IP 无法进入隧道；而 **PAC 模式** 可以精准分流家中内网网段与内网短域名。
 
 5. **访问效果**：在外网电脑浏览器中直接输入 `http://192.168.1.100:8123`（Home Assistant）或 `http://192.168.1.10:5000`（NAS），即可像在家中局域网一样直接访问。
@@ -183,7 +173,7 @@ docker run -d \
    local_port = 3017
    remote_port = 3017
    ```
-4. **随身电脑 `S5Tunnel Client` 配置（`s5tc.ini`）**（连接公网 VPS 暴露出来的 `S5Tunnel Server` 入口，配合实践 1 中的 `pac.txt`）：
+4. **随身电脑 `S5Tunnel Client` 配置（`s5tc.ini`）**（连接公网 VPS 暴露出来的 `S5Tunnel Server` 入口，配合实践 1 中的 `pac.ini`）：
    ```ini
    [common]
    server_addr = your.vps.ip
@@ -287,12 +277,13 @@ local_port = 1080
 # redir_port = 1081
 ```
 
-### PAC 分流规则 ([conf/pac.txt](conf/pac.txt))
+### PAC 分流规则 ([conf/pac.ini](conf/pac.ini))
 
-`pac.txt` 放置于 `s5tc.ini` 同目录下，包含 3 组核心配置项：
-- `defaultAction`：`direct`（默认，仅命中的内网列表走隧道）或 `proxy`（除直连列表外全走隧道）。
-- `proxyNetworks` / `proxyDomains`：走 S5Tunnel 隧道的内网网段（IP/掩码）与域名/主机名列表。
-- `directNetworks` / `directDomains`：优先级更高的直连例外列表（可用于排除与家中同网段的当前本地路由器 IP，如 `192.168.1.1`）。
+`pac.ini` 采用简洁的多行分段格式，可放置在服务端 `s5ts.ini` 同目录（客户端启动时拉取一次）和/或客户端 `s5tc.ini` 同目录：
+- `[default]`：可选 `action = direct`（默认）或 `action = proxy`（未命中时的默认策略，客户端设置优先于服务端）。
+- `[proxy]`：走 S5Tunnel 隧道的列表，每行一条（自动识别单 IP、IPv4 CIDR 网段与域名）。
+- `[direct]`：直连例外列表，每行一条，同侧内优先级高于 `[proxy]`（本地规则整体优先于服务端规则）。
+- 客户端本地提供 3 个端点：`/pac`（本地与服务端融合）、`/pac/local`（纯本地）、`/pac/server`（纯服务端）。
 
 ---
 

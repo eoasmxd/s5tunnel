@@ -60,7 +60,7 @@ build_target() {
         env "${build_env[@]}" go build -ldflags "${LDFLAGS} -H=windowsgui" -o "${stage_dir}/s5tc-gui.exe" ./cmd/s5tc-gui
     fi
 
-    cp ./LICENSE ./README.md ./README.zh.md ./conf/*.ini ./conf/pac.txt "${stage_dir}/"
+    cp ./LICENSE ./README.md ./README.zh.md ./conf/*.ini "${stage_dir}/"
 
     if [[ "${os}" == "windows" ]]; then
         (cd "${WORK_DIR}" && zip -rq "${OUT_DIR}/${pkg_name}.zip" "${pkg_name}")

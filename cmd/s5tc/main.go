@@ -27,11 +27,16 @@ func main() {
 	}
 
 	go func() {
-		if err := tunnel.ProbeServer(cfg.ServerAddr, cfg.TLSVerify); err != nil {
+		rules, err := tunnel.FetchServerPAC(cfg)
+		if err != nil {
 			log.Printf("startup server probe failed %s: %v", cfg.ServerAddr, err)
 			return
 		}
-		log.Printf("startup server probe ok: %s", cfg.ServerAddr)
+		if rules.IsEmpty() {
+			log.Printf("startup server probe ok: %s", cfg.ServerAddr)
+			return
+		}
+		log.Printf("startup server probe ok: %s (server pac loaded)", cfg.ServerAddr)
 	}()
 
 	var wg sync.WaitGroup
@@ -39,10 +44,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var pacLog string
-			if tunnel.HasPACFile(cfg) {
-				pacLog = fmt.Sprintf("pac available at http://%s/pac", tunnel.NormalizeLocalAddr(cfg.LocalAddr))
-			}
+			pacLog := fmt.Sprintf("pac available at http://%s/pac (/pac/local, /pac/server)", tunnel.NormalizeLocalAddr(cfg.LocalAddr))
 			serveTCP(cfg.LocalAddr, "mixed", pacLog, func(c net.Conn) {
 				tunnel.HandleMixedProxy(c, cfg)
 			})

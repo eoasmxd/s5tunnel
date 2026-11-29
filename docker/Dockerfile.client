@@ -11,7 +11,7 @@ FROM alpine:latest
 RUN apk --no-cache add ca-certificates tzdata
 COPY --from=builder /bin/s5tc /usr/local/bin/s5tc
 COPY conf/s5tc.ini /etc/s5tunnel/s5tc.ini
-COPY conf/pac.txt /etc/s5tunnel/pac.txt
+COPY conf/pac.ini /etc/s5tunnel/pac.ini
 
 VOLUME ["/etc/s5tunnel"]
 EXPOSE 1080
