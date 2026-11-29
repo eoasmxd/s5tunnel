@@ -286,13 +286,13 @@ func (t *trayApp) showContextMenu() {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeGlobal), menuIDGlobal, "全局模式")
+	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeGlobal), menuIDGlobal, ui.menuGlobal)
 	if t.pacEnabled() {
-		appendMenuItem(hMenu, mfString|checkedFlag(mode == modePAC), menuIDPAC, "PAC 模式")
+		appendMenuItem(hMenu, mfString|checkedFlag(mode == modePAC), menuIDPAC, ui.menuPAC)
 	}
-	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeDisabled), menuIDDisabled, "禁用")
+	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeDisabled), menuIDDisabled, ui.menuDisabled)
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-	appendMenuItem(hMenu, mfString, menuIDQuit, "退出")
+	appendMenuItem(hMenu, mfString, menuIDQuit, ui.menuQuit)
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
