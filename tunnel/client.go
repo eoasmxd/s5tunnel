@@ -152,7 +152,9 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
 	tlsConn, err := ConnectServerWithTLS(cfg.ServerAddr, cfg.TLSVerify)
 	if err != nil {
-		return nil, fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
+		wrapped := fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
+		reportTunnelStatus(cfg, wrapped)
+		return nil, wrapped
 	}
 
 	ts := time.Now().Unix()
@@ -175,10 +177,19 @@ func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		tlsConn.Close()
-		return nil, fmt.Errorf("server rejected connection %s: HTTP %d", target, resp.StatusCode)
+		wrapped := fmt.Errorf("%w %s: HTTP %d", ErrServerRejected, target, resp.StatusCode)
+		reportTunnelStatus(cfg, wrapped)
+		return nil, wrapped
 	}
 
+	reportTunnelStatus(cfg, nil)
 	return NewBufConn(tlsConn, br), nil
+}
+
+func reportTunnelStatus(cfg ClientConfig, err error) {
+	if cfg.OnTunnelStatus != nil {
+		cfg.OnTunnelStatus(err)
+	}
 }
 
 func normalizeHostPort(host, defaultPort string) string {

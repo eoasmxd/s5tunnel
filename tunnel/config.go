@@ -12,12 +12,13 @@ import (
 )
 
 type ClientConfig struct {
-	LocalAddr  string
-	RedirAddr  string
-	ServerAddr string
-	Token      string
-	TLSVerify  bool
-	PACFile    string
+	LocalAddr      string
+	RedirAddr      string
+	ServerAddr     string
+	Token          string
+	TLSVerify      bool
+	PACFile        string
+	OnTunnelStatus func(error)
 }
 
 type ServerConfig struct {

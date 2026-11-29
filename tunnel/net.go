@@ -58,6 +58,56 @@ func ConnectServerWithTLS(addr string, tlsVerify bool) (net.Conn, error) {
 	return tlsConn, nil
 }
 
+var ErrServerRejected = errors.New("server rejected connection")
+
+// ProbeServer 对服务端执行一次 TCP 与 TLS 握手连通性探测。
+// ProbeServer performs a single TCP and TLS handshake connectivity probe to the server.
+func ProbeServer(serverAddr string, tlsVerify bool) error {
+	conn, err := ConnectServerWithTLS(serverAddr, tlsVerify)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// ClassifyTunnelError 将服务端连接错误归类为简短状态与可读提示。
+// ClassifyTunnelError classifies a server connection error into a short status and readable detail.
+func ClassifyTunnelError(err error) (shortStatus, detail string) {
+	if err == nil {
+		return "正常", ""
+	}
+	if errors.Is(err, ErrServerRejected) {
+		return "认证失败 (Token 错误)", "服务端拒绝连接，请检查 token 或服务端配置"
+	}
+
+	var certVerifyErr *tls.CertificateVerificationError
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalidErr x509.CertificateInvalidError
+	var sysRootsErr x509.SystemRootsError
+	if errors.As(err, &certVerifyErr) ||
+		errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &sysRootsErr) {
+		return "证书校验失败", "TLS 证书校验未通过，请检查服务端证书/域名或关闭 tls_verify"
+	}
+
+	var recordHeaderErr tls.RecordHeaderError
+	var alertErr tls.AlertError
+	if errors.As(err, &recordHeaderErr) || errors.As(err, &alertErr) {
+		return "TLS 握手失败", "服务端 TLS 握手失败，请检查服务端端口与证书配置"
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "连接超时", "连接服务端超时，请检查网络、防火墙或服务端地址与端口"
+	}
+
+	return "无法连接服务端", "无法连接到服务端，请检查网络、地址或服务端是否已启动"
+}
+
 // NewClientTLSConfig 创建客户端 TLS 配置，支持按需启用服务端证书校验。
 // NewClientTLSConfig creates a client TLS configuration with optional server certificate verification.
 func NewClientTLSConfig(serverAddr string, tlsVerify bool) *tls.Config {
