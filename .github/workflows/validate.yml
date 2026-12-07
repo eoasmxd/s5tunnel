@@ -25,11 +25,20 @@ jobs:
 
       - name: Validate Linux Build
         run: |
-          go build -v -o /dev/null ./cmd/s5tc
-          go build -v -o /dev/null ./cmd/s5ts
+          mkdir -p dist/linux_amd64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -v -o dist/linux_amd64/s5tc ./cmd/s5tc
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -v -o dist/linux_amd64/s5ts ./cmd/s5ts
 
       - name: Validate Windows Build
         run: |
-          env GOOS=windows go build -v -o /dev/null ./cmd/s5tc
-          env GOOS=windows go build -ldflags "-H=windowsgui" -v -o /dev/null ./cmd/s5tc-gui
-          env GOOS=windows go build -v -o /dev/null ./cmd/s5ts
+          mkdir -p dist/windows_amd64
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -v -o dist/windows_amd64/s5tc.exe ./cmd/s5tc
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -H=windowsgui" -v -o dist/windows_amd64/s5tc-gui.exe ./cmd/s5tc-gui
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -v -o dist/windows_amd64/s5ts.exe ./cmd/s5ts
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: s5tunnel-debug
+          path: dist/
+          retention-days: 1
