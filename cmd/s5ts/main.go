@@ -19,7 +19,7 @@ import (
 
 const (
 	handshakeTimeout   = 10 * time.Second
-	idleRequestTimeout = 90 * time.Second
+	idleRequestTimeout = 15 * time.Second
 	targetKeepAlive    = 30 * time.Second
 )
 
