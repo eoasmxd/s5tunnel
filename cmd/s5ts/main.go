@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,7 +17,16 @@ import (
 	"github.com/eoasmxd/s5tunnel/tunnel"
 )
 
-const handshakeTimeout = 10 * time.Second
+const (
+	handshakeTimeout   = 10 * time.Second
+	idleRequestTimeout = 90 * time.Second
+	targetKeepAlive    = 30 * time.Second
+)
+
+var targetDialer = &net.Dialer{
+	Timeout:   handshakeTimeout,
+	KeepAlive: targetKeepAlive,
+}
 
 func main() {
 	confPath := flag.String("c", "./s5ts.ini", "config file path")
@@ -57,11 +67,21 @@ func main() {
 func handleServer(conn net.Conn, cfg tunnel.ServerConfig) {
 	defer conn.Close()
 
-	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := tlsConn.Handshake(); err != nil {
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(idleRequestTimeout))
 	br := bufio.NewReader(conn)
 	req, err := http.ReadRequest(br)
 	if err != nil {
-		tunnel.WriteHTTP404(conn)
+		if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			tunnel.WriteHTTP404(conn)
+		}
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -87,9 +107,10 @@ func handleServer(conn net.Conn, cfg tunnel.ServerConfig) {
 		return
 	}
 
-	targetConn, err := net.DialTimeout("tcp", req.Host, handshakeTimeout)
+	targetConn, err := targetDialer.Dial("tcp", req.Host)
 	if err != nil {
 		log.Printf("connect target failed %s: %v", req.Host, err)
+		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
 	defer targetConn.Close()
@@ -99,7 +120,6 @@ func handleServer(conn net.Conn, cfg tunnel.ServerConfig) {
 		return
 	}
 
-	log.Printf("proxy %s <-> %s", conn.RemoteAddr(), req.Host)
 	if err := tunnel.Relay(tunnel.NewBufConn(conn, br), targetConn); err != nil {
 		log.Printf("relay error: %v", err)
 	}

@@ -8,8 +8,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -68,7 +71,6 @@ func ForwardTarget(conn net.Conn, target string, cfg ClientConfig) {
 	}
 	defer tlsConn.Close()
 
-	log.Printf("proxy %s <-> %s <-> %s", conn.RemoteAddr(), cfg.ServerAddr, target)
 	if err := Relay(tlsConn, conn); err != nil {
 		log.Printf("relay error: %v", err)
 	}
@@ -77,7 +79,9 @@ func ForwardTarget(conn net.Conn, target string, cfg ClientConfig) {
 func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 	req, err := http.ReadRequest(br)
 	if err != nil {
-		log.Printf("read HTTP proxy request failed: %v", err)
+		if !errors.Is(err, io.EOF) {
+			log.Printf("read HTTP proxy request failed: %v", err)
+		}
 		return
 	}
 	defer req.Body.Close()
@@ -101,7 +105,6 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 			return
 		}
 
-		log.Printf("proxy %s <-> %s <-> %s", conn.RemoteAddr(), cfg.ServerAddr, target)
 		if err := Relay(tlsConn, NewBufConn(conn, br)); err != nil {
 			log.Printf("relay error: %v", err)
 		}
@@ -143,46 +146,159 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 		return
 	}
 
-	log.Printf("proxy %s <-> %s <-> %s", conn.RemoteAddr(), cfg.ServerAddr, target)
 	if err := Relay(tlsConn, NewBufConn(conn, br)); err != nil {
 		log.Printf("relay error: %v", err)
 	}
 }
 
-func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
+var (
+	errTunnelHandshakeEOF     = errors.New("tunnel closed before connect response")
+	errTunnelHandshakeTimeout = errors.New("tunnel connect response timeout")
+)
+
+const (
+	winErrNetnameDeleted = syscall.Errno(64)
+	wsaeNetReset         = syscall.Errno(10052)
+	wsaeConnAborted      = syscall.Errno(10053)
+	wsaeConnReset        = syscall.Errno(10054)
+	wsaeShutdown         = syscall.Errno(10058)
+)
+
+func isStalePooledReadErr(err error) bool {
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENETRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return errors.Is(err, wsaeConnReset) ||
+			errors.Is(err, wsaeConnAborted) ||
+			errors.Is(err, wsaeNetReset) ||
+			errors.Is(err, wsaeShutdown) ||
+			errors.Is(err, winErrNetnameDeleted)
+	}
+	return false
+}
+
+// readConnectResponse 同步读取并校验服务端对 CONNECT 的响应头，返回包装了剩余预读字节的缓冲读取器。
+// readConnectResponse synchronously reads and validates the server CONNECT response header, returning a buffered reader with any prefetched bytes.
+func readConnectResponse(conn net.Conn, target string, cfg ClientConfig, pool *serverConnPool, fromPool bool, pooledAt time.Time) (*bufio.Reader, error) {
+	timeout := connectResponseTimeout
+	if fromPool {
+		timeout = pooledConnectResponseTimeout
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		if isStalePooledReadErr(err) {
+			if fromPool && pool != nil {
+				pool.discardOlderThan(pooledAt)
+			}
+			return nil, fmt.Errorf("read server response failed (%w): %w", errTunnelHandshakeEOF, err)
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if fromPool && pool != nil {
+				pool.discardOlderThan(pooledAt)
+			}
+			wrapped := fmt.Errorf("read server response failed (%w): %w", errTunnelHandshakeTimeout, err)
+			if !fromPool {
+				reportTunnelStatus(cfg, wrapped)
+			}
+			return nil, wrapped
+		}
+		return nil, fmt.Errorf("read server response failed: %w", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusBadGateway {
+		if pool != nil {
+			pool.markVerified()
+		}
+		reportTunnelStatus(cfg, nil)
+		return nil, fmt.Errorf("server failed to connect target %s: HTTP %d", target, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		if pool != nil {
+			pool.handleAuthRejected()
+		}
+		wrapped := fmt.Errorf("%w %s: HTTP %d", ErrServerRejected, target, resp.StatusCode)
+		reportTunnelStatus(cfg, wrapped)
+		return nil, wrapped
+	}
+	if pool != nil {
+		pool.markVerified()
+	}
+	reportTunnelStatus(cfg, nil)
+	return br, nil
+}
+
+func writeConnectRequest(conn net.Conn, target, token string) error {
+	ts := time.Now().Unix()
+	authKey := GetAuthKey(token, ts)
+	reqStr := fmt.Sprintf(
+		"CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-Timestamp: %d\r\nX-Auth: %s\r\n\r\n",
+		target, target, ts, authKey,
+	)
+	if _, err := io.WriteString(conn, reqStr); err != nil {
+		return fmt.Errorf("send CONNECT request failed: %w", err)
+	}
+	return nil
+}
+
+func dialTunnelFresh(target string, cfg ClientConfig, pool *serverConnPool) (net.Conn, error) {
 	tlsConn, err := ConnectServerWithTLS(cfg.ServerAddr, cfg.TLSVerify)
+	if err != nil {
+		if pool != nil {
+			pool.recordDialFailure()
+		}
+		wrapped := fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
+		reportTunnelStatus(cfg, wrapped)
+		return nil, wrapped
+	}
+
+	if err := writeConnectRequest(tlsConn, target, cfg.Token); err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+
+	br, err := readConnectResponse(tlsConn, target, cfg, pool, false, time.Time{})
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+	return NewBufConn(tlsConn, br), nil
+}
+
+func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
+	pool := getServerConnPool(cfg.ServerAddr, cfg.TLSVerify)
+	tlsConn, pooledAt, fromPool, err := pool.acquire()
 	if err != nil {
 		wrapped := fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
 		reportTunnelStatus(cfg, wrapped)
 		return nil, wrapped
 	}
 
-	ts := time.Now().Unix()
-	authKey := GetAuthKey(cfg.Token, ts)
-	reqStr := fmt.Sprintf(
-		"CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-Timestamp: %d\r\nX-Auth: %s\r\n\r\n",
-		target, target, ts, authKey,
-	)
-	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
-		tlsConn.Close()
-		return nil, fmt.Errorf("send CONNECT request failed: %w", err)
+	if err := writeConnectRequest(tlsConn, target, cfg.Token); err != nil {
+		_ = tlsConn.Close()
+		if fromPool {
+			pool.discardOlderThan(pooledAt)
+			return dialTunnelFresh(target, cfg, pool)
+		}
+		return nil, err
 	}
 
-	br := bufio.NewReader(tlsConn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	br, err := readConnectResponse(tlsConn, target, cfg, pool, fromPool, pooledAt)
 	if err != nil {
-		tlsConn.Close()
-		return nil, fmt.Errorf("read server response failed: %w", err)
+		_ = tlsConn.Close()
+		if fromPool && (errors.Is(err, errTunnelHandshakeEOF) || errors.Is(err, errTunnelHandshakeTimeout)) {
+			return dialTunnelFresh(target, cfg, pool)
+		}
+		return nil, err
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		tlsConn.Close()
-		wrapped := fmt.Errorf("%w %s: HTTP %d", ErrServerRejected, target, resp.StatusCode)
-		reportTunnelStatus(cfg, wrapped)
-		return nil, wrapped
-	}
-
-	reportTunnelStatus(cfg, nil)
 	return NewBufConn(tlsConn, br), nil
 }
 
