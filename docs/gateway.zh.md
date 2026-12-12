@@ -1,4 +1,4 @@
-# Linux 旁路透明代理网关部署指南（轻量单向 SD-WAN）
+# Linux 旁路透明代理网关部署指南（分支机构单向内网接入）
 
 [English](gateway.md) | 简体中文 · [返回项目主页](../README.zh.md)
 
