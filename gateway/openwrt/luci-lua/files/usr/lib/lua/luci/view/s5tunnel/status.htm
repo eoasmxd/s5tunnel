@@ -1,0 +1,28 @@
+<script type="text/javascript">//<![CDATA[
+XHR.poll(5, '<%=url([[admin]], [[services]], [[s5tunnel]], [[status]])%>', null,
+	function(xhr, data) {
+		var statusElement = document.getElementById('s5tunnel_status');
+		if (data && statusElement) {
+			var html = '';
+			if (data.running) {
+				html += '<em><b style="color:green">S5Tunnel <%:RUNNING%></b></em>';
+			} else {
+				html += '<em><b style="color:red">S5Tunnel <%:NOT RUNNING%></b></em>';
+			}
+			if (data.dns_enabled) {
+				if (data.dns_running) {
+					html += ' &nbsp;&nbsp; <em><b style="color:green">DNS2SOCKS <%:RUNNING%></b></em>';
+				} else {
+					html += ' &nbsp;&nbsp; <em><b style="color:red">DNS2SOCKS <%:NOT RUNNING%></b></em>';
+				}
+			}
+			statusElement.innerHTML = html;
+		}
+	}
+);
+//]]></script>
+<fieldset class="cbi-section">
+	<p id="s5tunnel_status">
+		<em><%:Collecting data...%></em>
+	</p>
+</fieldset>

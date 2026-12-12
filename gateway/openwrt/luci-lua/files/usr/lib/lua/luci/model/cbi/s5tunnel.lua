@@ -1,0 +1,276 @@
+local nixio = require "nixio"
+
+local config_map, main_section, option
+local enabled_option, local_enabled_option, redir_enabled_option, lan_if_option, dns_enabled_option, dns_upstream_option
+
+local function trim(value)
+	return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function is_valid_ipv4_cidr(entry)
+	local ip, mask = entry:match("^(%d+%.%d+%.%d+%.%d+)/(%d+)$")
+	if not ip then
+		ip = entry:match("^(%d+%.%d+%.%d+%.%d+)$")
+	end
+	if not ip then
+		return false
+	end
+	local octet_count = 0
+	for segment in ip:gmatch("%d+") do
+		local octet_value = tonumber(segment)
+		if not octet_value or octet_value < 0 or octet_value > 255 then
+			return false
+		end
+		octet_count = octet_count + 1
+	end
+	if octet_count ~= 4 then
+		return false
+	end
+	if mask then
+		local prefix = tonumber(mask)
+		if not prefix or prefix < 0 or prefix > 32 then
+			return false
+		end
+	end
+	return true
+end
+
+local function parse_subnet_lines(value)
+	local list = {}
+	local seen = {}
+	for line in (value or ""):gsub("\r\n", "\n"):gsub("\r", "\n"):gmatch("[^\n]+") do
+		local item = trim(line:gsub("%s*[#;].*$", ""))
+		if item ~= "" then
+			if not is_valid_ipv4_cidr(item) then
+				return nil, item
+			end
+			if not seen[item] then
+				seen[item] = true
+				table.insert(list, item)
+			end
+		end
+	end
+	return list, nil
+end
+
+local function list_network_interfaces()
+	local iface_map = {}
+	local addrs = nixio.getifaddrs() or {}
+	for _, entry in ipairs(addrs) do
+		local iface_name = entry.name
+		if iface_name and iface_name ~= "lo"
+			and not iface_name:match("^sit")
+			and not iface_name:match("^ip6tnl") then
+			if not iface_map[iface_name] then
+				iface_map[iface_name] = { name = iface_name, ipv4 = nil }
+			end
+			if entry.family == "inet" and entry.addr and not iface_map[iface_name].ipv4 then
+				iface_map[iface_name].ipv4 = entry.addr
+			end
+		end
+	end
+
+	local iface_list = {}
+	for _, iface_info in pairs(iface_map) do
+		table.insert(iface_list, iface_info)
+	end
+	table.sort(iface_list, function(left, right)
+		return left.name < right.name
+	end)
+	return iface_list
+end
+
+local function has_selected_interface(raw_value)
+	if type(raw_value) == "table" then
+		for _, item in pairs(raw_value) do
+			if trim(tostring(item or "")) ~= "" then
+				return true
+			end
+		end
+		return false
+	end
+	if type(raw_value) == "string" then
+		return trim(raw_value) ~= ""
+	end
+	return false
+end
+
+local function bind_subnet_textarea(field, uci_option)
+	field.rows = 8
+	field.wrap = "off"
+	field.rmempty = true
+
+	field.cfgvalue = function(self, section)
+		local items = self.map.uci:get_list(self.map.config, section, uci_option)
+		if type(items) == "table" and #items > 0 then
+			return table.concat(items, "\n")
+		end
+		return ""
+	end
+
+	field.validate = function(self, value, section)
+		local _, invalid_entry = parse_subnet_lines(value)
+		if invalid_entry then
+			return nil, translate("Invalid IPv4/CIDR entry: ") .. invalid_entry
+		end
+		return value
+	end
+
+	field.write = function(self, section, value)
+		local list = parse_subnet_lines(value)
+		if list and #list > 0 then
+			self.map.uci:set_list(self.map.config, section, uci_option, list)
+		else
+			self.map.uci:delete(self.map.config, section, uci_option)
+		end
+		self.map.changed = true
+	end
+
+	field.remove = function(self, section)
+		self.map.uci:delete(self.map.config, section, uci_option)
+		self.map.changed = true
+	end
+end
+
+config_map = Map("s5tunnel", translate("S5Tunnel"), translate("Lightweight TCP transparent proxy and tunnel client."))
+
+config_map:section(SimpleSection).template = "s5tunnel/status"
+
+main_section = config_map:section(NamedSection, "main", "s5tunnel", translate("General Settings"))
+main_section.anonymous = true
+main_section.addremove = false
+
+enabled_option = main_section:option(Flag, "enabled", translate("Enable"))
+enabled_option.default = "0"
+enabled_option.rmempty = false
+
+option = main_section:option(Value, "server_addr", translate("Server Address"), translate("Remote S5Tunnel server IP or domain name."))
+option.rmempty = false
+
+option = main_section:option(Value, "server_port", translate("Server Port"))
+option.datatype = "port"
+option.default = "3017"
+option.rmempty = false
+
+option = main_section:option(Value, "token", translate("Token"), translate("Authentication token matching the server."))
+option.password = true
+
+option = main_section:option(Flag, "tls_verify", translate("Verify TLS Certificate"), translate("Verify server certificate using system trusted CAs."))
+option.default = "0"
+option.rmempty = false
+
+local_enabled_option = main_section:option(Flag, "local_enabled", translate("Enable Local Proxy"), translate("Enable local SOCKS5/HTTP mixed proxy."))
+local_enabled_option.default = "1"
+local_enabled_option.rmempty = false
+
+option = main_section:option(Value, "local_addr", translate("Local Proxy Address"), translate("Listen address for local SOCKS5/HTTP mixed proxy."))
+option.datatype = "ip4addr"
+option.default = "0.0.0.0"
+option:depends("local_enabled", "1")
+
+option = main_section:option(Value, "local_port", translate("Local Proxy Port"))
+option.datatype = "port"
+option.default = "1080"
+option:depends("local_enabled", "1")
+
+redir_enabled_option = main_section:option(Flag, "redir_enabled", translate("Enable Transparent Proxy"), translate("Intercept LAN TCP traffic via iptables REDIRECT."))
+redir_enabled_option.default = "0"
+redir_enabled_option.rmempty = false
+function redir_enabled_option.validate(self, value, section)
+	if enabled_option:formvalue(section) == "1" then
+		if value ~= "1" and local_enabled_option:formvalue(section) ~= "1" then
+			return nil, translate("Local mixed proxy or transparent proxy must be enabled at least one.")
+		end
+		if value == "1" and not has_selected_interface(lan_if_option:formvalue(section)) then
+			return nil, translate("At least one inbound interface must be selected when transparent proxy is enabled.")
+		end
+	end
+	return value
+end
+
+option = main_section:option(Value, "redir_port", translate("Transparent Proxy Port"))
+option.datatype = "port"
+option.default = "1081"
+option:depends("redir_enabled", "1")
+
+lan_if_option = main_section:option(MultiValue, "lan_if", translate("LAN Interfaces"), translate("Select inbound interfaces for transparent proxy."))
+lan_if_option.widget = "checkbox"
+lan_if_option.delimiter = " "
+lan_if_option.rmempty = true
+lan_if_option:depends("redir_enabled", "1")
+local known_interfaces = {}
+for _, iface_info in ipairs(list_network_interfaces()) do
+	known_interfaces[iface_info.name] = true
+	local label = iface_info.ipv4 and (iface_info.name .. " (" .. iface_info.ipv4 .. ")") or iface_info.name
+	lan_if_option:value(iface_info.name, label)
+end
+local saved_lan_if = config_map.uci:get("s5tunnel", "main", "lan_if")
+if type(saved_lan_if) == "string" then
+	for iface_name in saved_lan_if:gmatch("%S+") do
+		if not known_interfaces[iface_name] then
+			known_interfaces[iface_name] = true
+			lan_if_option:value(iface_name, iface_name)
+		end
+	end
+end
+
+option = main_section:option(ListValue, "redir_mode", translate("Proxy Mode"))
+option:value("subnet", translate("Subnet (Proxy Specified Subnets Only)"))
+option:value("global", translate("Global (Bypass Specified Subnets)"))
+option.default = "subnet"
+option:depends("redir_enabled", "1")
+
+option = main_section:option(Flag, "bypass_private", translate("Bypass Private Subnets"), translate("Bypass RFC1918, CGNAT and reserved IPv4 subnets."))
+option.default = "1"
+option.rmempty = false
+option:depends({ redir_enabled = "1", redir_mode = "global" })
+
+option = main_section:option(TextValue, "bypass_subnets", translate("Extra Bypass Subnets"), translate("One IPv4 or CIDR per line. Empty lines and # comments are ignored."))
+bind_subnet_textarea(option, "bypass_subnets")
+option:depends({ redir_enabled = "1", redir_mode = "global" })
+
+option = main_section:option(TextValue, "proxy_subnets", translate("Target Proxy Subnets"), translate("One IPv4 or CIDR per line. Empty lines and # comments are ignored."))
+bind_subnet_textarea(option, "proxy_subnets")
+option:depends({ redir_enabled = "1", redir_mode = "subnet" })
+
+option = main_section:option(Flag, "reject_quic", translate("Reject QUIC (UDP 443)"), translate("Return ICMP Port Unreachable for target UDP 443 to force TCP fallback."))
+option.default = "1"
+option.rmempty = false
+option:depends("redir_enabled", "1")
+
+option = main_section:option(Flag, "self_proxy", translate("Proxy Router Traffic"), translate("Also redirect TCP traffic initiated by the router itself."))
+option.default = "0"
+option.rmempty = false
+option:depends("redir_enabled", "1")
+
+option = main_section:option(Flag, "masquerade", translate("Enable MASQUERADE"), translate("Enable POSTROUTING MASQUERADE only when stateful firewall drops asynchronous bypass traffic."))
+option.default = "0"
+option.rmempty = false
+option:depends("redir_enabled", "1")
+
+dns_enabled_option = main_section:option(Flag, "dns_enabled", translate("Enable DNS2SOCKS"), translate("Forward DNS queries to remote DNS server via local SOCKS5 proxy. Point DHCP/DNS forwardings to 127.0.0.1#<port> (keep direct DNS if server address is a domain)."))
+dns_enabled_option.default = "0"
+dns_enabled_option.rmempty = false
+function dns_enabled_option.validate(self, value, section)
+	if enabled_option:formvalue(section) == "1" and value == "1" then
+		if local_enabled_option:formvalue(section) ~= "1" then
+			return nil, translate("Local mixed proxy must be enabled when DNS2SOCKS is enabled.")
+		end
+		if trim(tostring(dns_upstream_option:formvalue(section) or "")) == "" then
+			return nil, translate("Upstream DNS server must be specified when DNS2SOCKS is enabled.")
+		end
+	end
+	return value
+end
+
+option = main_section:option(Value, "dns_port", translate("DNS Listen Port"), translate("Listen port on 127.0.0.1 for DNS2SOCKS."))
+option.datatype = "port"
+option.default = "5335"
+option:depends("dns_enabled", "1")
+
+dns_upstream_option = main_section:option(Value, "dns_upstream", translate("Upstream DNS Server"), translate("Remote DNS server as IP:PORT (e.g. headquarters internal DNS 10.10.0.53:53)."))
+dns_upstream_option.datatype = "hostport"
+dns_upstream_option.placeholder = "10.10.0.53:53"
+dns_upstream_option:depends("dns_enabled", "1")
+
+return config_map

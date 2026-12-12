@@ -1,0 +1,150 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "S5Tunnel"
+msgstr "S5Tunnel"
+
+msgid "Lightweight TCP transparent proxy and tunnel client."
+msgstr "轻量级 TCP 透明代理与隧道客户端。"
+
+msgid "RUNNING"
+msgstr "运行中"
+
+msgid "NOT RUNNING"
+msgstr "未运行"
+
+msgid "Collecting data..."
+msgstr "正在获取状态..."
+
+msgid "General Settings"
+msgstr "基本设置"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Server Address"
+msgstr "服务端地址"
+
+msgid "Remote S5Tunnel server IP or domain name."
+msgstr "远端 S5Tunnel 服务端 IP 或域名。"
+
+msgid "Server Port"
+msgstr "服务端端口"
+
+msgid "Token"
+msgstr "连接密码"
+
+msgid "Authentication token matching the server."
+msgstr "与服务端保持一致的认证密码。"
+
+msgid "Verify TLS Certificate"
+msgstr "校验 TLS 证书"
+
+msgid "Verify server certificate using system trusted CAs."
+msgstr "使用系统默认受信任 CA 校验服务端证书。"
+
+msgid "Enable Local Proxy"
+msgstr "启用本地混合代理"
+
+msgid "Enable local SOCKS5/HTTP mixed proxy."
+msgstr "启用本地 SOCKS5/HTTP 混合代理。"
+
+msgid "Local Proxy Address"
+msgstr "本地混合代理地址"
+
+msgid "Listen address for local SOCKS5/HTTP mixed proxy."
+msgstr "本地 SOCKS5/HTTP 混合代理监听地址。"
+
+msgid "Local Proxy Port"
+msgstr "本地混合代理端口"
+
+msgid "Enable Transparent Proxy"
+msgstr "启用透明代理"
+
+msgid "Intercept LAN TCP traffic via iptables REDIRECT."
+msgstr "通过 iptables REDIRECT 接管局域网 TCP 流量。"
+
+msgid "Local mixed proxy or transparent proxy must be enabled at least one."
+msgstr "本地混合代理与透明代理至少需启用一项。"
+
+msgid "At least one inbound interface must be selected when transparent proxy is enabled."
+msgstr "启用透明代理时至少需选择一个入站网卡。"
+
+msgid "Transparent Proxy Port"
+msgstr "透明代理端口"
+
+msgid "LAN Interfaces"
+msgstr "局域网接口"
+
+msgid "Select inbound interfaces for transparent proxy."
+msgstr "勾选需要接管透明代理流量的入站网卡。"
+
+msgid "Proxy Mode"
+msgstr "分流模式"
+
+msgid "Global (Bypass Specified Subnets)"
+msgstr "全局代理（绕过指定网段）"
+
+msgid "Subnet (Proxy Specified Subnets Only)"
+msgstr "网段模式（仅代理指定目标网段）"
+
+msgid "Bypass Private Subnets"
+msgstr "绕过私网与保留网段"
+
+msgid "Bypass RFC1918, CGNAT and reserved IPv4 subnets."
+msgstr "自动绕过 RFC1918 私网、CGNAT 及保留 IPv4 网段。"
+
+msgid "Extra Bypass Subnets"
+msgstr "额外绕过网段"
+
+msgid "Target Proxy Subnets"
+msgstr "代理目标网段"
+
+msgid "One IPv4 or CIDR per line. Empty lines and # comments are ignored."
+msgstr "每行一条 IPv4 或 CIDR，自动忽略空行与 # 注释。"
+
+msgid "Reject QUIC (UDP 443)"
+msgstr "阻断 QUIC（UDP 443）"
+
+msgid "Return ICMP Port Unreachable for target UDP 443 to force TCP fallback."
+msgstr "对代理目标的 UDP 443 返回 ICMP 端口不可达，促使客户端快速回退 TCP。"
+
+msgid "Proxy Router Traffic"
+msgstr "代理路由器本机流量"
+
+msgid "Also redirect TCP traffic initiated by the router itself."
+msgstr "同时将路由器本机发起的 TCP 流量纳入透明代理。"
+
+msgid "Enable MASQUERADE"
+msgstr "启用 MASQUERADE"
+
+msgid "Enable POSTROUTING MASQUERADE only when stateful firewall drops asynchronous bypass traffic."
+msgstr "仅在旁路由启用状态防火墙导致异步直连断流时按需开启。"
+
+msgid "Invalid IPv4/CIDR entry: "
+msgstr "无效的 IPv4/CIDR 条目："
+
+msgid "Enable DNS2SOCKS"
+msgstr "启用 DNS2SOCKS"
+
+msgid "Forward DNS queries to remote DNS server via local SOCKS5 proxy. Point DHCP/DNS forwardings to 127.0.0.1#<port> (keep direct DNS if server address is a domain)."
+msgstr "经本地 SOCKS5 代理转发远端 DNS 查询。请在 DHCP/DNS 的 DNS 转发填写 127.0.0.1#<端口>（若服务端地址为域名，请为其保留直连 DNS）。"
+
+msgid "Local mixed proxy must be enabled when DNS2SOCKS is enabled."
+msgstr "启用 DNS2SOCKS 时必须同时启用本地混合代理。"
+
+msgid "DNS Listen Port"
+msgstr "DNS 监听端口"
+
+msgid "Listen port on 127.0.0.1 for DNS2SOCKS."
+msgstr "DNS2SOCKS 在 127.0.0.1 上的本地监听端口。"
+
+msgid "Upstream DNS Server"
+msgstr "上游 DNS 服务器"
+
+msgid "Remote DNS server as IP:PORT (e.g. headquarters internal DNS 10.10.0.53:53)."
+msgstr "远端 DNS 服务器地址，格式为 IP:PORT（例如总部内网 DNS 10.10.0.53:53）。"
+
+msgid "Upstream DNS server must be specified when DNS2SOCKS is enabled."
+msgstr "启用 DNS2SOCKS 时必须填写上游 DNS 服务器。"
+

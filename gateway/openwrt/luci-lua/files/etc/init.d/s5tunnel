@@ -1,0 +1,432 @@
+#!/bin/sh /etc/rc.common
+
+START=90
+STOP=15
+USE_PROCD=1
+
+EXTRA_COMMANDS="fw_reload"
+EXTRA_HELP="        fw_reload       Reload transparent proxy firewall rules"
+
+S5TC_BIN="/usr/bin/s5tc"
+CONF_FILE="/var/etc/s5tc.ini"
+FW_INCLUDE="/var/etc/s5tunnel.include"
+IPSET_BYPASS="s5tunnel_bypass"
+IPSET_PROXY="s5tunnel_proxy"
+
+resolve_server_ips() {
+	local host="$1"
+	local ips=""
+	[ -n "$host" ] || return 0
+	case "$host" in
+		\[*\]) host="${host#[}"; host="${host%]}" ;;
+	esac
+	if printf '%s\n' "$host" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+		printf '%s\n' "$host"
+		return 0
+	fi
+	if command -v resolveip >/dev/null 2>&1; then
+		ips="$(resolveip -4 -t 5 "$host" 2>/dev/null || true)"
+		if [ -n "$ips" ]; then
+			printf '%s\n' "$ips"
+			return 0
+		fi
+	fi
+	if command -v nslookup >/dev/null 2>&1; then
+		ips="$(nslookup "$host" 2>/dev/null | awk '
+			/^Name:/ { in_ans = 1; next }
+			in_ans && /^Address/ {
+				for (field_idx = 2; field_idx <= NF; field_idx++) {
+					if ($field_idx ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print $field_idx
+				}
+			}
+		' | awk '!seen[$0]++' || true)"
+		if [ -n "$ips" ]; then
+			printf '%s\n' "$ips"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+normalize_cidr_stream() {
+	awk '
+		{
+			gsub(/\r/, "")
+			sub(/^[ \t]+/, "")
+			sub(/[ \t]+$/, "")
+			sub(/[ \t]*[#;].*$/, "")
+			if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/) {
+				print $0
+			} else if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+				printf "%s/32\n", $0
+			}
+		}
+	' | awk '!seen[$0]++'
+}
+
+iptables_clear_jumps() {
+	local table="$1"
+	local chain="$2"
+	local target="$3"
+	iptables -t "$table" -S "$chain" 2>/dev/null | awk -v table_name="$table" -v target_jump="$target" '
+		length($0) >= length(target_jump) && substr($0, length($0) - length(target_jump) + 1) == target_jump {
+			sub(/^-A /, "-D ", $0)
+			printf "iptables -t %s %s\n", table_name, $0
+		}
+	' | while IFS= read -r delete_cmd; do
+		$delete_cmd 2>/dev/null || true
+	done
+}
+
+fw_stop() {
+	command -v iptables >/dev/null 2>&1 || return 0
+
+	iptables_clear_jumps nat PREROUTING "-j S5TUNNEL"
+	iptables_clear_jumps nat OUTPUT "-j S5TUNNEL"
+	iptables -t nat -F S5TUNNEL 2>/dev/null || true
+	iptables -t nat -X S5TUNNEL 2>/dev/null || true
+
+	iptables_clear_jumps filter FORWARD "-j S5TUNNEL_QUIC"
+	iptables_clear_jumps filter OUTPUT "-j S5TUNNEL_QUIC"
+	iptables -t filter -F S5TUNNEL_QUIC 2>/dev/null || true
+	iptables -t filter -X S5TUNNEL_QUIC 2>/dev/null || true
+
+	iptables_clear_jumps nat POSTROUTING "-j S5TUNNEL_MASQ"
+	iptables -t nat -F S5TUNNEL_MASQ 2>/dev/null || true
+	iptables -t nat -X S5TUNNEL_MASQ 2>/dev/null || true
+
+	if command -v ipset >/dev/null 2>&1; then
+		ipset destroy "$IPSET_BYPASS" 2>/dev/null || true
+		ipset destroy "$IPSET_PROXY" 2>/dev/null || true
+	fi
+}
+
+ensure_fw_include() {
+	mkdir -p /var/etc
+	cat > "$FW_INCLUDE" <<'EOF'
+#!/bin/sh
+/etc/init.d/s5tunnel fw_reload
+EOF
+	chmod 755 "$FW_INCLUDE"
+
+	if [ "$(uci -q get firewall.s5tunnel)" != "include" ]; then
+		uci -q batch <<-EOF
+			set firewall.s5tunnel='include'
+			set firewall.s5tunnel.type='script'
+			set firewall.s5tunnel.path='$FW_INCLUDE'
+			set firewall.s5tunnel.reload='1'
+			commit firewall
+		EOF
+	elif [ "$(uci -q get firewall.s5tunnel.path)" != "$FW_INCLUDE" ] || [ "$(uci -q get firewall.s5tunnel.reload)" != "1" ]; then
+		uci -q batch <<-EOF
+			set firewall.s5tunnel.type='script'
+			set firewall.s5tunnel.path='$FW_INCLUDE'
+			set firewall.s5tunnel.reload='1'
+			commit firewall
+		EOF
+	fi
+}
+
+clear_fw_include() {
+	[ -f "$FW_INCLUDE" ] && : > "$FW_INCLUDE"
+	return 0
+}
+
+collect_uci_list() {
+	printf '%s\n' "$1" >> "$UCI_LIST_FILE"
+}
+
+fw_start() {
+	local server_addr redir_port lan_if redir_mode bypass_private reject_quic self_proxy masquerade
+	local server_ips enable_self iface bypass_list_file proxy_list_file
+
+	fw_stop
+
+	config_get server_addr main server_addr ""
+	config_get redir_port main redir_port "1081"
+	config_get lan_if main lan_if ""
+	config_get redir_mode main redir_mode "subnet"
+	config_get_bool bypass_private main bypass_private 1
+	config_get_bool reject_quic main reject_quic 1
+	config_get_bool self_proxy main self_proxy 0
+	config_get_bool masquerade main masquerade 0
+
+	if [ -z "$lan_if" ]; then
+		logger -t s5tunnel -p daemon.err "transparent proxy inbound interface is empty, skipping firewall setup"
+		return 1
+	fi
+	[ -n "$redir_port" ] && [ "$redir_port" != "0" ] || {
+		logger -t s5tunnel -p daemon.err "transparent proxy port is not configured, skipping firewall setup"
+		return 1
+	}
+
+	if [ "$masquerade" = "1" ]; then
+		iptables -t nat -N S5TUNNEL_MASQ
+		for iface in $lan_if; do
+			iptables -t nat -A S5TUNNEL_MASQ -o "$iface" -j MASQUERADE
+		done
+		iptables -t nat -A POSTROUTING -j S5TUNNEL_MASQ
+	fi
+
+	server_ips=""
+	if [ -n "$server_addr" ]; then
+		server_ips="$(resolve_server_ips "$server_addr" || true)"
+	fi
+
+	enable_self="$self_proxy"
+	if [ -n "$server_addr" ] && [ -z "$server_ips" ]; then
+		logger -t s5tunnel -p daemon.warn "failed to resolve IPv4 for server_addr ($server_addr)"
+		if [ "$enable_self" = "1" ]; then
+			logger -t s5tunnel -p daemon.warn "self_proxy disabled automatically to prevent routing loop"
+			enable_self="0"
+		fi
+	fi
+
+	bypass_list_file="/tmp/s5tunnel_bypass.$$"
+	proxy_list_file="/tmp/s5tunnel_proxy.$$"
+
+	{
+		cat <<'EOF'
+0.0.0.0/8
+127.0.0.0/8
+169.254.0.0/16
+224.0.0.0/4
+240.0.0.0/4
+255.255.255.255/32
+EOF
+		if [ "$redir_mode" = "global" ] && [ "$bypass_private" = "1" ]; then
+			cat <<'EOF'
+10.0.0.0/8
+100.64.0.0/10
+172.16.0.0/12
+192.168.0.0/16
+EOF
+		fi
+		[ -n "$server_ips" ] && printf '%s\n' "$server_ips"
+		if [ "$redir_mode" = "global" ]; then
+			UCI_LIST_FILE="/tmp/s5tunnel_uci_bypass.$$"
+			: > "$UCI_LIST_FILE"
+			config_list_foreach main bypass_subnets collect_uci_list
+			cat "$UCI_LIST_FILE"
+			rm -f "$UCI_LIST_FILE"
+		fi
+	} | normalize_cidr_stream > "$bypass_list_file"
+
+	{
+		echo "create $IPSET_BYPASS hash:net family inet -exist"
+		echo "flush $IPSET_BYPASS"
+		awk -v setname="$IPSET_BYPASS" '{ printf "add %s %s -exist\n", setname, $0 }' "$bypass_list_file"
+	} | ipset -! restore
+
+	if [ "$redir_mode" = "subnet" ]; then
+		UCI_LIST_FILE="/tmp/s5tunnel_uci_proxy.$$"
+		: > "$UCI_LIST_FILE"
+		config_list_foreach main proxy_subnets collect_uci_list
+		normalize_cidr_stream < "$UCI_LIST_FILE" > "$proxy_list_file"
+		rm -f "$UCI_LIST_FILE"
+
+		if [ ! -s "$proxy_list_file" ]; then
+			logger -t s5tunnel -p daemon.warn "subnet mode proxy list is empty, skipping redirect rules"
+			rm -f "$bypass_list_file" "$proxy_list_file"
+			ensure_fw_include
+			return 0
+		fi
+
+		{
+			echo "create $IPSET_PROXY hash:net family inet -exist"
+			echo "flush $IPSET_PROXY"
+			awk -v setname="$IPSET_PROXY" '{ printf "add %s %s -exist\n", setname, $0 }' "$proxy_list_file"
+		} | ipset -! restore
+	fi
+
+	rm -f "$bypass_list_file" "$proxy_list_file"
+
+	iptables -t nat -N S5TUNNEL
+	iptables -t nat -A S5TUNNEL -m set --match-set "$IPSET_BYPASS" dst -j RETURN
+	iptables -t nat -A S5TUNNEL -p tcp ! --syn -j RETURN
+	if [ "$redir_mode" = "subnet" ]; then
+		iptables -t nat -A S5TUNNEL -p tcp -m set --match-set "$IPSET_PROXY" dst -j REDIRECT --to-ports "$redir_port"
+	else
+		iptables -t nat -A S5TUNNEL -p tcp -j REDIRECT --to-ports "$redir_port"
+	fi
+	for iface in $lan_if; do
+		iptables -t nat -A PREROUTING -i "$iface" -p tcp -j S5TUNNEL
+	done
+
+	if [ "$reject_quic" = "1" ]; then
+		iptables -t filter -N S5TUNNEL_QUIC
+		iptables -t filter -A S5TUNNEL_QUIC -m set --match-set "$IPSET_BYPASS" dst -j RETURN
+		if [ "$redir_mode" = "subnet" ]; then
+			iptables -t filter -A S5TUNNEL_QUIC -p udp --dport 443 -m set --match-set "$IPSET_PROXY" dst -j REJECT --reject-with icmp-port-unreachable
+		else
+			iptables -t filter -A S5TUNNEL_QUIC -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+		fi
+		for iface in $lan_if; do
+			iptables -t filter -I FORWARD 1 -i "$iface" -p udp --dport 443 -j S5TUNNEL_QUIC
+		done
+	fi
+
+	if [ "$enable_self" = "1" ]; then
+		iptables -t nat -A OUTPUT -p tcp -j S5TUNNEL
+		if [ "$reject_quic" = "1" ]; then
+			iptables -t filter -I OUTPUT 1 -p udp --dport 443 -j S5TUNNEL_QUIC
+		fi
+	fi
+
+	ensure_fw_include
+}
+
+start_service() {
+	local enabled server_addr server_port token tls_verify local_addr local_port redir_enabled redir_port
+	local local_enabled local_enabled_cfg tls_verify_value
+	local dns_enabled dns_port dns_upstream dns2socks_bin socks_host
+
+	config_load s5tunnel
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" != "1" ]; then
+		fw_stop
+		clear_fw_include
+		rm -f "$CONF_FILE"
+		return 0
+	fi
+
+	if [ ! -x "$S5TC_BIN" ]; then
+		logger -t s5tunnel -p daemon.err "executable not found: $S5TC_BIN"
+		return 1
+	fi
+
+	config_get server_addr main server_addr ""
+	config_get server_port main server_port ""
+	config_get token main token ""
+	config_get_bool tls_verify main tls_verify 0
+	config_get local_enabled_cfg main local_enabled ""
+	config_get local_addr main local_addr "0.0.0.0"
+	config_get local_port main local_port ""
+	config_get_bool redir_enabled main redir_enabled 0
+	config_get redir_port main redir_port "1081"
+	config_get_bool dns_enabled main dns_enabled 0
+	config_get dns_port main dns_port "5335"
+	config_get dns_upstream main dns_upstream ""
+
+	if [ -z "$server_addr" ] || [ -z "$server_port" ]; then
+		logger -t s5tunnel -p daemon.err "server_addr and server_port must not be empty"
+		return 1
+	fi
+
+	if [ -n "$local_enabled_cfg" ]; then
+		config_get_bool local_enabled main local_enabled 1
+	elif [ -n "$local_port" ] && [ "$local_port" != "0" ]; then
+		local_enabled=1
+	else
+		local_enabled=0
+	fi
+	if [ "$local_enabled" = "1" ] && { [ -z "$local_port" ] || [ "$local_port" = "0" ]; }; then
+		logger -t s5tunnel -p daemon.err "local proxy enabled with invalid port, disabling local proxy"
+		local_enabled=0
+	fi
+
+	if [ "$local_enabled" != "1" ] && [ "$redir_enabled" != "1" ]; then
+		logger -t s5tunnel -p daemon.err "at least one of local proxy or transparent proxy must be enabled"
+		return 1
+	fi
+
+	[ "$tls_verify" = "1" ] && tls_verify_value="true" || tls_verify_value="false"
+	[ -n "$local_addr" ] || local_addr="0.0.0.0"
+
+	mkdir -p /var/etc
+	(
+		umask 077
+		cat > "$CONF_FILE" <<-EOF
+		[common]
+		server_addr = $server_addr
+		server_port = $server_port
+		token = $token
+		tls_verify = $tls_verify_value
+		EOF
+		if [ "$local_enabled" = "1" ]; then
+			cat >> "$CONF_FILE" <<-EOF
+			local_addr = $local_addr
+			local_port = $local_port
+			EOF
+		fi
+		if [ "$redir_enabled" = "1" ]; then
+			cat >> "$CONF_FILE" <<-EOF
+			redir_addr = 0.0.0.0
+			redir_port = $redir_port
+			EOF
+		fi
+	)
+
+	procd_open_instance s5tc
+	procd_set_param command "$S5TC_BIN" -c "$CONF_FILE"
+	procd_set_param file "$CONF_FILE"
+	procd_set_param limits nofile="65535 65535"
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	if [ "$dns_enabled" = "1" ]; then
+		dns2socks_bin="$(command -v dns2socks 2>/dev/null || echo /usr/bin/dns2socks)"
+		if [ ! -x "$dns2socks_bin" ]; then
+			logger -t s5tunnel -p daemon.err "executable not found: $dns2socks_bin, skipping dns2socks"
+		elif [ "$local_enabled" != "1" ]; then
+			logger -t s5tunnel -p daemon.err "dns2socks requires local proxy to be enabled"
+		elif [ -z "$dns_upstream" ]; then
+			logger -t s5tunnel -p daemon.err "dns_upstream is empty, skipping dns2socks"
+		else
+			[ -n "$dns_port" ] && [ "$dns_port" != "0" ] || dns_port="5335"
+			case "$dns_upstream" in
+				*:*) ;;
+				*) dns_upstream="${dns_upstream}:53" ;;
+			esac
+			if [ -z "$local_addr" ] || [ "$local_addr" = "0.0.0.0" ]; then
+				socks_host="127.0.0.1"
+			else
+				socks_host="$local_addr"
+			fi
+
+			procd_open_instance dns2socks
+			procd_set_param command "$dns2socks_bin" "${socks_host}:${local_port}" "$dns_upstream" "127.0.0.1:${dns_port}" -q
+			procd_set_param respawn
+			procd_set_param stdout 1
+			procd_set_param stderr 1
+			procd_close_instance
+		fi
+	fi
+
+	if [ "$redir_enabled" = "1" ]; then
+		fw_start
+	else
+		fw_stop
+		clear_fw_include
+	fi
+}
+
+stop_service() {
+	fw_stop
+	clear_fw_include
+	rm -f "$CONF_FILE"
+}
+
+reload_service() {
+	stop
+	start
+}
+
+fw_reload() {
+	local enabled redir_enabled
+	config_load s5tunnel
+	config_get_bool enabled main enabled 0
+	config_get_bool redir_enabled main redir_enabled 0
+	if [ "$enabled" = "1" ] && [ "$redir_enabled" = "1" ]; then
+		fw_start
+	else
+		fw_stop
+		clear_fw_include
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "s5tunnel"
+}

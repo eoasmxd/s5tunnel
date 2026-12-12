@@ -12,7 +12,8 @@ Instead of forwarding ports one by one for Home Assistant, Vaultwarden, NAS web 
 
 1. **Home Lab & Smart Home Access**: Securely access Vaultwarden, Home Assistant (`8123`), NAS web UI (`5000`/`443`), router admin pages, or internal cameras without exposing sensitive login interfaces directly on the internet.
 2. **Office & Lab Intranet Access**: Reach internal git servers, CI dashboards, databases, or test environments behind a single encrypted gateway.
-3. **Unified Single Entry Point**: Replace fragile multi-port forwarding rules with one authenticated tunnel entry, reducing your public attack surface to a single port.
+3. **Small Business / Branch Office Unidirectional Intranet Access (Lightweight SD-WAN)**: Deploy a single Linux host or OpenWrt router as a bypass gateway in a branch office so LAN devices (PCs, mobile devices, POS/scanners) can securely access HQ ERP, OA, finance, or internal Git servers by private IP/domain **with zero per-device client installation**. Connectivity is strictly unidirectional (branch -> HQ), isolating branch LANs from HQ exposure.
+4. **Unified Single Entry Point**: Replace fragile multi-port forwarding rules with one authenticated tunnel entry, reducing your public attack surface to a single port.
 
 ---
 
@@ -21,6 +22,7 @@ Instead of forwarding ports one by one for Home Assistant, Vaultwarden, NAS web 
 - **Zero Internal Port Exposure**: Expose only a single encrypted tunnel entry publicly while keeping internal IPs and service ports completely unreachable from the internet.
 - **Standard TLS & Access Control**: End-to-end standard TLS encryption with dynamic Token authentication, rejecting unauthorized access and invalid probes.
 - **Single-Port Mixed Proxy & PAC Routing**: Serve SOCKS5, HTTP/HTTPS proxy, and PAC auto-configuration on one local port for precise subnet and domain routing.
+- **Transparent Bypass Gateway & OpenWrt Plugin**: Includes Linux (`nftables` / `iptables`) bypass gateway scripts and an OpenWrt LuCI plugin supporting targeted HQ private subnet routing without modifying client devices.
 - **Lightweight Cross-Platform & Windows Tray**: Pure Go standard library implementation (zero third-party dependencies) for Linux, Windows, macOS, and Docker, including the single-file Windows tray program `S5Tunnel GUI`.
 
 ---
@@ -244,6 +246,39 @@ Because both `S5Tunnel Server` and `L4Tunnel Server` run over standard TLS and t
      local_port = 1080
      ```
 
+### 4. Branch Office Lightweight Unidirectional SD-WAN — Linux / OpenWrt Bypass Gateway for HQ ERP / OA
+
+For small companies or remote branch offices, you do **not** need full bidirectional Layer-3 site-to-site routing or VPN software on every employee workstation. Deploy a single `S5Tunnel Server` at headquarters and place one Linux host or OpenWrt router as a bypass gateway on the branch LAN so the whole branch can securely reach HQ ERP, OA, finance, or internal code repositories:
+
+```text
+Branch Devices (192.168.10.x) ─► Branch Bypass Gateway (S5Tunnel Client :1081) ══TLS══► HQ S5Tunnel Server (:3017) ─► HQ ERP/OA (10.10.0.0/16)
+      └─ Regular internet traffic ──────────────────────────────────────────────────────────────────────► Direct via branch WAN
+```
+
+1. **HQ `S5Tunnel Server` (`s5ts.ini`)** (deployed at HQ public entry, or behind `L4Tunnel` / Nginx port-443 SNI):
+   ```ini
+   [common]
+   bind_addr = 0.0.0.0
+   bind_port = 3017
+   token = your_strong_s5t_token
+   ```
+2. **Branch Bypass Gateway `S5Tunnel Client` (`s5tc.ini`)** (`redir_addr` must be `0.0.0.0`):
+   ```ini
+   [common]
+   server_addr = hq.yourcompany.com
+   server_port = 3017
+   token = your_strong_s5t_token
+   redir_addr = 0.0.0.0
+   redir_port = 1081
+   ```
+3. **Route Only HQ Private Subnets (`subnet` mode)**:
+   - Set gateway split mode to **`subnet`** and list only HQ subnets (e.g., `10.10.0.0/16`). Everyday internet traffic stays direct on the branch WAN without consuming HQ bandwidth, and HQ never routes into the branch LAN.
+   - If HQ ERP / OA uses private internal domains (e.g., `erp.corp.local`), enable **DNS2SOCKS** in the OpenWrt plugin pointing to HQ internal DNS (e.g., `10.10.0.53:53`), and forward only that domain to `127.0.0.1#5335` in `DHCP/DNS`.
+
+For full network topology, kernel tuning, firewall rules, and LuCI plugin installation details, see:
+- Linux Bypass Gateway Guide: [docs/gateway.md](docs/gateway.md)
+- OpenWrt / LuCI Plugin Guide: [docs/openwrt.md](docs/openwrt.md)
+
 ---
 
 ## Configuration
@@ -303,8 +338,11 @@ GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -H=windowsgui" -o s5tc-gui.ex
 # Local build
 make
 
-# Cross-compile and package for all platforms
+# Cross-compile and package all platforms (including Linux gateway scripts and OpenWrt .ipk packages)
 make release
+
+# Build OpenWrt LuCI .ipk packages only (x86_64 / aarch64_generic / mipsel_24kc)
+make openwrt
 ```
 
 ### 3. Local Docker Build
