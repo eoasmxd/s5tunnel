@@ -12,7 +12,7 @@ Instead of forwarding ports one by one for Home Assistant, Vaultwarden, NAS web 
 
 1. **Home Lab & Smart Home Access**: Securely access Vaultwarden, Home Assistant (`8123`), NAS web UI (`5000`/`443`), router admin pages, or internal cameras without exposing sensitive login interfaces directly on the internet.
 2. **Office & Lab Intranet Access**: Reach internal git servers, CI dashboards, databases, or test environments behind a single encrypted gateway.
-3. **Small Business / Branch Office Unidirectional Intranet Access (Lightweight SD-WAN)**: Deploy a single Linux host or OpenWrt router as a bypass gateway in a branch office so LAN devices (PCs, mobile devices, POS/scanners) can securely access HQ ERP, OA, finance, or internal Git servers by private IP/domain **with zero per-device client installation**. Connectivity is strictly unidirectional (branch -> HQ), isolating branch LANs from HQ exposure.
+3. **Small Business & Branch Office Unidirectional Intranet Access**: Deploy a single Linux host or OpenWrt router as a bypass gateway in a branch office so LAN devices (PCs, mobile devices, POS/scanners) can securely access HQ ERP, OA, finance, or internal Git servers by private IP/domain **with zero per-device client installation**. Connectivity is strictly unidirectional (branch -> HQ), isolating branch LANs from HQ exposure.
 4. **Unified Single Entry Point**: Replace fragile multi-port forwarding rules with one authenticated tunnel entry, reducing your public attack surface to a single port.
 
 ---
@@ -246,9 +246,9 @@ Because both `S5Tunnel Server` and `L4Tunnel Server` run over standard TLS and t
      local_port = 1080
      ```
 
-### 4. Branch Office Lightweight Unidirectional SD-WAN — Linux / OpenWrt Bypass Gateway for HQ ERP / OA
+### 4. Branch Office Unidirectional Intranet Access — Linux / OpenWrt Bypass Gateway for HQ ERP / OA
 
-For small companies or remote branch offices, you do **not** need full bidirectional Layer-3 site-to-site routing or VPN software on every employee workstation. Deploy a single `S5Tunnel Server` at headquarters and place one Linux host or OpenWrt router as a bypass gateway on the branch LAN so the whole branch can securely reach HQ ERP, OA, finance, or internal code repositories:
+For small companies or remote branch offices, you do **not** need heavy bidirectional Layer-3 site-to-site VPNs, commercial SD-WAN appliances, or VPN software on every employee workstation. Deploy a single `S5Tunnel Server` at headquarters and place one Linux host or OpenWrt router as a bypass gateway on the branch LAN so the whole branch can securely reach HQ ERP, OA, finance, or internal code repositories:
 
 ```text
 Branch Devices (192.168.10.x) ─► Branch Bypass Gateway (S5Tunnel Client :1081) ══TLS══► HQ S5Tunnel Server (:3017) ─► HQ ERP/OA (10.10.0.0/16)

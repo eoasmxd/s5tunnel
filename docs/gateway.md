@@ -1,4 +1,4 @@
-# Linux Bypass Transparent Proxy Gateway Guide (Lightweight Unidirectional SD-WAN)
+# Linux Bypass Transparent Proxy Gateway Guide (Branch-to-HQ Intranet Access)
 
 English | [简体中文](gateway.zh.md) · [Back to Project Home](../README.md)
 
