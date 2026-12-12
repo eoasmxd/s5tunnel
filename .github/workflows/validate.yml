@@ -37,6 +37,14 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -H=windowsgui" -v -o dist/windows_amd64/s5tc-gui.exe ./cmd/s5tc-gui
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -v -o dist/windows_amd64/s5ts.exe ./cmd/s5ts
 
+      - name: Validate Gateway Shell Scripts
+        run: |
+          sh -n gateway/linux/*.sh gateway/openwrt/luci-lua/pack-ipk.sh gateway/openwrt/luci-lua/files/etc/init.d/s5tunnel
+
+      - name: Validate OpenWrt IPK Packaging
+        run: |
+          sh ./gateway/openwrt/luci-lua/pack-ipk.sh --arch x86_64 --bin ./dist/linux_amd64/s5tc --out-dir ./dist/openwrt
+
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v7
         with:

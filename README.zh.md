@@ -12,7 +12,8 @@ S5Tunnel 是基于 Go 标准库实现（零第三方依赖）的轻量级加密�
 
 1. **家庭内网安全访问**：远程安全访问家中的 Vaultwarden、Home Assistant（`8123`）、NAS 管理后台（`5000`/`443`）、软路由/路由器后台或内网摄像头，无需把敏感登录后台直接挂到公网。
 2. **办公/实验室私网接入**：通过单一加密入口访问内网代码仓库、构建面板、数据库或测试环境。
-3. **替代逐端口映射的统一入口**：用一条加密隧道代替零散的端口转发规则，将公网暴露面收敛到单个高安全端口。
+3. **小型公司与分支机构单向内网互联（轻量 SD-WAN）**：在分支办公室部署一台 Linux 主机或 OpenWrt 路由器作为旁路网关，办公室内终端（PC、手机、收银/扫码设备）**无需安装任何客户端**，即可按总部内网 IP 或域名安全访问总部 ERP、OA、财务系统或私有 Git；连接严格单向（分支 → 总部），总部侧不会路由进分支局域网。
+4. **替代逐端口映射的统一入口**：用一条加密隧道代替零散的端口转发规则，将公网暴露面收敛到单个高安全端口。
 
 ---
 
@@ -21,6 +22,7 @@ S5Tunnel 是基于 Go 标准库实现（零第三方依赖）的轻量级加密�
 - **零内网端口暴露**：公网仅开放唯一加密隧道入口，不暴露内网 IP 与业务端口，即可安全访问内网各类服务。
 - **标准 TLS 与访问控制**：全链路采用标准 TLS 加密与 Token 动态认证，拒绝未授权访问与非法探测。
 - **单端口混合代理与 PAC 分流**：同一本地端口同时提供 SOCKS5、HTTP/HTTPS 代理及 PAC 自动分流服务，支持按内网网段与域名精准路由。
+- **透明旁路网关与 OpenWrt 插件**：提供 Linux（`nftables` / `iptables`）旁路网关脚本与 OpenWrt LuCI 图形化插件，支持按总部私网网段精准分流，零终端改造实现分支机构安全入网。
 - **轻量跨平台与 Windows 托盘**：纯 Go 标准库零第三方依赖，支持 Linux / Windows / macOS 与 Docker 部署，另提供单文件 Windows 托盘程序 `S5Tunnel GUI`。
 
 ---
@@ -247,6 +249,39 @@ docker run -d \
      local_port = 1080
      ```
 
+### 4. 分支机构轻量单向 SD-WAN — Linux / OpenWrt 旁路网关接入总部 ERP / OA
+
+面向小型公司或异地分支办公室场景：**无需复杂的双向三层 VPN 组网，也无需在每台员工电脑上装客户端**。只需在总部部署单一 `S5Tunnel Server`，在分支局域网放置一台普通 Linux 主机或 OpenWrt 路由器作为旁路网关，即可让分支全员安全访问总部内网 ERP、OA、财务系统或内部代码库：
+
+```text
+分支终端 (192.168.10.x) ─► 分支旁路网关 (S5Tunnel Client :1081) ══TLS══► 总部 S5Tunnel Server (:3017) ─► 总部 ERP/OA (10.10.0.0/16)
+      └─ 日常公网流量 ─────────────────────────────────────────────────────────────────────► 分支宽带直连出网
+```
+
+1. **总部 `S5Tunnel Server`（`s5ts.ini`）**（部署在总部公网入口或经 `L4Tunnel`/Nginx 443 复用暴露）：
+   ```ini
+   [common]
+   bind_addr = 0.0.0.0
+   bind_port = 3017
+   token = your_strong_s5t_token
+   ```
+2. **分支旁路网关 `S5Tunnel Client`（`s5tc.ini`）**（`redir_addr` 必须为 `0.0.0.0`）：
+   ```ini
+   [common]
+   server_addr = hq.yourcompany.com
+   server_port = 3017
+   token = your_strong_s5t_token
+   redir_addr = 0.0.0.0
+   redir_port = 1081
+   ```
+3. **仅路由总部私网段（`subnet` 模式）**：
+   - 将分流模式设为 **`subnet`**，仅填总部内网网段（例如 `10.10.0.0/16`），员工日常外网流量直接在分支本地出网，不占用总部宽带，且总部侧无法反向进入分支局域网。
+   - 若总部 ERP / OA 使用内部私有域名（如 `erp.corp.local`），可在 OpenWrt 插件开启 **DNS2SOCKS** 并把上游 DNS 设为总部内网 DNS（如 `10.10.0.53:53`），配合 `DHCP/DNS` 仅将该私有域转发给本地 `127.0.0.1#5335`。
+
+详细拓扑、内核路由参数、防火墙规则及 LuCI 插件安装说明请参见：
+- Linux 旁路网关部署指南：[docs/gateway.zh.md](docs/gateway.zh.md)
+- OpenWrt / LuCI 插件使用指南：[docs/openwrt.zh.md](docs/openwrt.zh.md)
+
 ---
 
 ## 配置文件说明
@@ -306,8 +341,11 @@ GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -H=windowsgui" -o s5tc-gui.ex
 # 本地编译
 make
 
-# 全平台交叉编译与打包
+# 全平台交叉编译与打包（含 Linux 旁路网关脚本与 OpenWrt 主流架构 .ipk）
 make release
+
+# 仅编译打包 OpenWrt LuCI 插件（x86_64 / aarch64_generic / mipsel_24kc）
+make openwrt
 ```
 
 ### 3. 本地手工构建 Docker 镜像
