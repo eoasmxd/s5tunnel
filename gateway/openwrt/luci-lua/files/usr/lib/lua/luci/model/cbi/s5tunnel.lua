@@ -1,10 +1,67 @@
 local nixio = require "nixio"
 
-local config_map, main_section, option
+local config_map, main_section, server_section, option
 local enabled_option, local_enabled_option, redir_enabled_option, lan_if_option, dns_enabled_option, dns_upstream_option
+local server_enabled_opt, server_name_opt, server_addr_opt
 
 local function trim(value)
 	return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function parse_probe_interval_seconds(value)
+	local trimmed = trim(tostring(value or ""))
+	if trimmed == "" then
+		return 300
+	end
+	if trimmed:match("^%d+$") then
+		local secs = tonumber(trimmed)
+		if secs and secs >= 10 then
+			return secs
+		end
+		return nil
+	end
+	local total = 0
+	local pos = 1
+	local len = #trimmed
+	while pos <= len do
+		local rest = trimmed:sub(pos)
+		local num_str, unit, next_rel = rest:match("^(%d+)([smh])()")
+		if not num_str then
+			return nil
+		end
+		local amount = tonumber(num_str)
+		if not amount then
+			return nil
+		end
+		if unit == "s" then
+			total = total + amount
+		elseif unit == "m" then
+			total = total + amount * 60
+		elseif unit == "h" then
+			total = total + amount * 3600
+		end
+		pos = pos + next_rel - 1
+	end
+	if total < 10 then
+		return nil
+	end
+	return total
+end
+
+local function is_valid_server_name(value)
+	return value ~= "" and not value:find("[%s/%[%]]")
+end
+
+local function has_host_whitespace(value)
+	return value:find("%s") ~= nil
+end
+
+local function has_host_port(value)
+	if value:match("^%[.-%]:") then
+		return true
+	end
+	local _, colon_count = value:gsub(":", "")
+	return colon_count == 1
 end
 
 local function is_valid_ipv4_cidr(entry)
@@ -143,21 +200,44 @@ main_section.addremove = false
 enabled_option = main_section:option(Flag, "enabled", translate("Enable"))
 enabled_option.default = "0"
 enabled_option.rmempty = false
+function enabled_option.validate(self, value, section)
+	if value == "1" then
+		local has_active = false
+		for _, srv_sec in ipairs(server_section:cfgsections() or {}) do
+			local srv_addr = server_addr_opt:formvalue(srv_sec)
+			local srv_enabled
+			if srv_addr ~= nil then
+				srv_enabled = server_enabled_opt:formvalue(srv_sec)
+			else
+				srv_addr = server_addr_opt:cfgvalue(srv_sec)
+				srv_enabled = server_enabled_opt:cfgvalue(srv_sec)
+			end
+			if tostring(srv_enabled or "") == "1" and trim(tostring(srv_addr or "")) ~= "" then
+				has_active = true
+				break
+			end
+		end
+		if not has_active then
+			return nil, translate("At least one enabled server must be configured.")
+		end
+	end
+	return value
+end
 
-option = main_section:option(Value, "server_addr", translate("Server Address"), translate("Remote S5Tunnel server IP or domain name."))
+option = main_section:option(Value, "fail_threshold", translate("Fail Threshold"), translate("Consecutive tunnel failures before temporarily disabling a server (default: 10)."))
+option.datatype = "and(uinteger,min(1))"
+option.default = "10"
 option.rmempty = false
 
-option = main_section:option(Value, "server_port", translate("Server Port"))
-option.datatype = "port"
-option.default = "3017"
+option = main_section:option(Value, "probe_interval", translate("Probe Interval"), translate("PAC probe interval for offline servers (default: 5m, at least 10s, e.g. 5m or 300)."))
+option.default = "5m"
 option.rmempty = false
-
-option = main_section:option(Value, "token", translate("Token"), translate("Authentication token matching the server."))
-option.password = true
-
-option = main_section:option(Flag, "tls_verify", translate("Verify TLS Certificate"), translate("Verify server certificate using system trusted CAs."))
-option.default = "0"
-option.rmempty = false
+function option.validate(self, value, section)
+	if not parse_probe_interval_seconds(value) then
+		return nil, translate("Probe interval must be at least 10s (e.g. 5m, 300s, or 300).")
+	end
+	return trim(tostring(value or ""))
+end
 
 local_enabled_option = main_section:option(Flag, "local_enabled", translate("Enable Local Proxy"), translate("Enable local SOCKS5/HTTP mixed proxy."))
 local_enabled_option.default = "1"
@@ -272,5 +352,66 @@ dns_upstream_option = main_section:option(Value, "dns_upstream", translate("Upst
 dns_upstream_option.datatype = "hostport"
 dns_upstream_option.placeholder = "10.10.0.53:53"
 dns_upstream_option:depends("dns_enabled", "1")
+
+server_section = config_map:section(TypedSection, "server", translate("Servers"), translate("Configure remote S5Tunnel servers. Traffic is routed by server PAC specificity and priority (smaller value means higher priority)."))
+server_section.template = "cbi/tblsection"
+server_section.anonymous = true
+server_section.addremove = true
+server_section.sortable = true
+
+server_enabled_opt = server_section:option(Flag, "enabled", translate("Enable"))
+server_enabled_opt.default = "1"
+server_enabled_opt.rmempty = false
+
+server_name_opt = server_section:option(Value, "name", translate("Name"))
+server_name_opt.rmempty = false
+function server_name_opt.validate(self, value, section)
+	local trimmed = trim(tostring(value or ""))
+	if not is_valid_server_name(trimmed) then
+		return nil, translate("Server name cannot be empty or contain spaces, '/', '[', or ']'.")
+	end
+	for _, other_section in ipairs(server_section:cfgsections() or {}) do
+		if other_section ~= section then
+			local other_name = self:formvalue(other_section)
+			if other_name == nil then
+				other_name = self:cfgvalue(other_section)
+			end
+			if trim(tostring(other_name or "")) == trimmed then
+				return nil, translate("Duplicate server name: ") .. trimmed
+			end
+		end
+	end
+	return trimmed
+end
+
+server_addr_opt = server_section:option(Value, "server_addr", translate("Server Address"))
+server_addr_opt.rmempty = false
+function server_addr_opt.validate(self, value, section)
+	local trimmed = trim(tostring(value or ""))
+	if trimmed == "" or has_host_whitespace(trimmed) then
+		return nil, translate("Server address cannot be empty or contain spaces.")
+	end
+	if has_host_port(trimmed) then
+		return nil, translate("Server address should not include port; use Server Port instead.")
+	end
+	return trimmed
+end
+
+option = server_section:option(Value, "server_port", translate("Server Port"))
+option.datatype = "port"
+option.default = "3017"
+option.rmempty = false
+
+option = server_section:option(Value, "token", translate("Token"))
+option.password = true
+
+option = server_section:option(Flag, "tls_verify", translate("Verify TLS"))
+option.default = "0"
+option.rmempty = false
+
+option = server_section:option(Value, "priority", translate("Priority"))
+option.datatype = "integer"
+option.default = "10"
+option.rmempty = false
 
 return config_map

@@ -15,15 +15,18 @@ import (
 )
 
 const (
-	socks4Version       = 4
-	socks5Version       = 5
-	cmdConnect          = 1
-	atypIPv4            = 1
-	atypDomainName      = 3
-	atypIPv6            = 4
-	socks4ReplyGranted  = 90
-	socks4ReplyRejected = 91
-	maxSocks4StringLen  = 255
+	socks4Version            = 4
+	socks5Version            = 5
+	cmdConnect               = 1
+	atypIPv4                 = 1
+	atypDomainName           = 3
+	atypIPv6                 = 4
+	socks4ReplyGranted       = 90
+	socks4ReplyRejected      = 91
+	socks5ReplySucceeded      = 0
+	socks5ReplyRefused        = 5
+	socks5ReplyCmdNotSupported = 7
+	maxSocks4StringLen        = 255
 )
 
 // HandleMixedProxy 在单端口同时处理 SOCKS4/SOCKS4a、SOCKS5、HTTP/HTTPS 代理与本地 PAC 请求。
@@ -38,23 +41,49 @@ func HandleMixedProxy(conn net.Conn, cfg ClientConfig) {
 	}
 
 	if first[0] == socks4Version {
-		target, err := socks4Handshake(br, conn)
+		target, err := readSocks4Request(br, conn)
 		if err != nil {
 			log.Printf("socks4 handshake failed: %v", err)
 			return
 		}
-		ForwardTarget(NewBufConn(conn, br), target, cfg)
+		remoteConn, err := dialTarget(target, cfg, true)
+		if err != nil {
+			log.Printf("%v", err)
+			_ = replySocks4(conn, socks4ReplyRejected)
+			return
+		}
+		defer remoteConn.Close()
+
+		if err := replySocks4(conn, socks4ReplyGranted); err != nil {
+			return
+		}
+		if err := Relay(remoteConn, NewBufConn(conn, br)); err != nil {
+			log.Printf("relay error: %v", err)
+		}
 		return
 	}
 
 	if first[0] == socks5Version {
 		bufConn := NewBufConn(conn, br)
-		target, err := socks5Handshake(bufConn)
+		target, err := readSocks5Request(bufConn)
 		if err != nil {
 			log.Printf("socks5 handshake failed: %v", err)
 			return
 		}
-		ForwardTarget(bufConn, target, cfg)
+		remoteConn, err := dialTarget(target, cfg, true)
+		if err != nil {
+			log.Printf("%v", err)
+			_ = replySocks5(bufConn, socks5ReplyRefused)
+			return
+		}
+		defer remoteConn.Close()
+
+		if err := replySocks5(bufConn, socks5ReplySucceeded); err != nil {
+			return
+		}
+		if err := Relay(remoteConn, bufConn); err != nil {
+			log.Printf("relay error: %v", err)
+		}
 		return
 	}
 
@@ -62,14 +91,24 @@ func HandleMixedProxy(conn net.Conn, cfg ClientConfig) {
 }
 
 func ForwardTarget(conn net.Conn, target string, cfg ClientConfig) {
-	tlsConn, err := dialTunnel(target, cfg)
+	forwardTarget(conn, target, cfg, true)
+}
+
+// ForwardRedirTarget 转发透明代理捕获的连接，仅允许路由至在线服务端。
+// ForwardRedirTarget forwards connections captured by transparent proxy, routing only to online servers.
+func ForwardRedirTarget(conn net.Conn, target string, cfg ClientConfig) {
+	forwardTarget(conn, target, cfg, false)
+}
+
+func forwardTarget(conn net.Conn, target string, cfg ClientConfig, allowDirect bool) {
+	remoteConn, err := dialTarget(target, cfg, allowDirect)
 	if err != nil {
 		log.Printf("%v", err)
 		return
 	}
-	defer tlsConn.Close()
+	defer remoteConn.Close()
 
-	if err := Relay(tlsConn, conn); err != nil {
+	if err := Relay(remoteConn, conn); err != nil {
 		log.Printf("relay error: %v", err)
 	}
 }
@@ -91,19 +130,19 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 			return
 		}
 
-		tlsConn, err := dialTunnel(target, cfg)
+		remoteConn, err := dialTarget(target, cfg, true)
 		if err != nil {
 			log.Printf("%v", err)
 			_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 			return
 		}
-		defer tlsConn.Close()
+		defer remoteConn.Close()
 
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
 
-		if err := Relay(tlsConn, NewBufConn(conn, br)); err != nil {
+		if err := Relay(remoteConn, NewBufConn(conn, br)); err != nil {
 			log.Printf("relay error: %v", err)
 		}
 		return
@@ -121,13 +160,13 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 		return
 	}
 
-	tlsConn, err := dialTunnel(target, cfg)
+	remoteConn, err := dialTarget(target, cfg, true)
 	if err != nil {
 		log.Printf("%v", err)
 		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 		return
 	}
-	defer tlsConn.Close()
+	defer remoteConn.Close()
 
 	req.RequestURI = ""
 	req.Host = host
@@ -139,41 +178,96 @@ func handleHTTPProxy(conn net.Conn, br *bufio.Reader, cfg ClientConfig) {
 	req.Header.Set("Connection", "close")
 	req.Close = true
 
-	if err := req.Write(tlsConn); err != nil {
+	if err := req.Write(remoteConn); err != nil {
 		log.Printf("write HTTP request failed: %v", err)
 		return
 	}
 
-	if err := Relay(tlsConn, NewBufConn(conn, br)); err != nil {
+	if err := Relay(remoteConn, NewBufConn(conn, br)); err != nil {
 		log.Printf("relay error: %v", err)
 	}
 }
 
-// readConnectResponse 同步读取并校验服务端对 CONNECT 的响应头，返回包装了剩余预读字节的缓冲读取器。
-func readConnectResponse(conn net.Conn, target string, cfg ClientConfig) (*bufio.Reader, error) {
-	_ = conn.SetReadDeadline(time.Now().Add(connectResponseTimeout))
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	_ = conn.SetReadDeadline(time.Time{})
+func dialTarget(target string, cfg ClientConfig, allowDirect bool) (net.Conn, error) {
+	if cfg.Manager == nil {
+		return nil, fmt.Errorf("no available server for target %s", target)
+	}
+	action, node := cfg.Manager.Resolve(target, allowDirect)
+	switch action {
+	case RouteDirect:
+		return dialDirect(target)
+	case RouteProxy:
+		return dialServerTunnel(target, node, cfg.Manager)
+	default:
+		return nil, fmt.Errorf("no available server for target %s", target)
+	}
+}
+
+func dialDirect(target string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultKeepAlive,
+	}
+	conn, err := dialer.Dial("tcp", target)
 	if err != nil {
-		wrapped := fmt.Errorf("read server response failed: %w", err)
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			reportTunnelStatus(cfg, wrapped)
-		}
+		return nil, fmt.Errorf("direct dial failed %s: %w", target, err)
+	}
+	return conn, nil
+}
+
+func dialServerTunnel(target string, node *ServerNode, mgr *ServerManager) (net.Conn, error) {
+	if node == nil {
+		return nil, fmt.Errorf("no available server for target %s", target)
+	}
+	tlsConn, err := ConnectServerWithTLS(node.Profile.ServerAddr, node.Profile.TLSVerify)
+	if err != nil {
+		wrapped := fmt.Errorf("connect server failed [%s] %s: %w", node.Profile.Name, node.Profile.ServerAddr, err)
+		mgr.RecordFailure(node, wrapped)
 		return nil, wrapped
+	}
+
+	if err := writeConnectRequest(tlsConn, target, node.Profile.Token); err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+
+	br, serverOK, tunnelErr, err := readServerConnectResponse(tlsConn, target)
+	if err != nil {
+		_ = tlsConn.Close()
+		if tunnelErr != nil {
+			mgr.RecordFailure(node, tunnelErr)
+		} else if serverOK {
+			mgr.RecordSuccess(node)
+		}
+		return nil, err
+	}
+	mgr.RecordSuccess(node)
+	return NewBufConn(tlsConn, br), nil
+}
+
+// readServerConnectResponse 同步读取服务端对 CONNECT 的响应头，并区分隧道层错误与目标不可达错误。
+// readServerConnectResponse synchronously reads the server's CONNECT response headers and distinguishes tunnel errors from unreachable targets.
+func readServerConnectResponse(conn net.Conn, target string) (br *bufio.Reader, serverOK bool, tunnelErr error, err error) {
+	_ = conn.SetReadDeadline(time.Now().Add(connectResponseTimeout))
+	br = bufio.NewReader(conn)
+	resp, readErr := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	_ = conn.SetReadDeadline(time.Time{})
+	if readErr != nil {
+		wrapped := fmt.Errorf("read server response failed: %w", readErr)
+		if errors.Is(readErr, os.ErrDeadlineExceeded) {
+			return nil, false, wrapped, wrapped
+		}
+		return nil, false, nil, wrapped
 	}
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusBadGateway {
-		reportTunnelStatus(cfg, nil)
-		return nil, fmt.Errorf("server failed to connect target %s: HTTP %d", target, resp.StatusCode)
+		return nil, true, nil, fmt.Errorf("server failed to connect target %s: HTTP %d", target, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		wrapped := fmt.Errorf("%w %s: HTTP %d", ErrServerRejected, target, resp.StatusCode)
-		reportTunnelStatus(cfg, wrapped)
-		return nil, wrapped
+		return nil, false, wrapped, wrapped
 	}
-	reportTunnelStatus(cfg, nil)
-	return br, nil
+	return br, true, nil, nil
 }
 
 func writeConnectRequest(conn net.Conn, target, token string) error {
@@ -187,33 +281,6 @@ func writeConnectRequest(conn net.Conn, target, token string) error {
 		return fmt.Errorf("send CONNECT request failed: %w", err)
 	}
 	return nil
-}
-
-func dialTunnel(target string, cfg ClientConfig) (net.Conn, error) {
-	tlsConn, err := ConnectServerWithTLS(cfg.ServerAddr, cfg.TLSVerify)
-	if err != nil {
-		wrapped := fmt.Errorf("connect server failed %s: %w", cfg.ServerAddr, err)
-		reportTunnelStatus(cfg, wrapped)
-		return nil, wrapped
-	}
-
-	if err := writeConnectRequest(tlsConn, target, cfg.Token); err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
-
-	br, err := readConnectResponse(tlsConn, target, cfg)
-	if err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
-	return NewBufConn(tlsConn, br), nil
-}
-
-func reportTunnelStatus(cfg ClientConfig, err error) {
-	if cfg.OnTunnelStatus != nil {
-		cfg.OnTunnelStatus(err)
-	}
 }
 
 func normalizeHostPort(host, defaultPort string) string {
@@ -230,7 +297,7 @@ func normalizeHostPort(host, defaultPort string) string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), defaultPort)
 }
 
-func socks5Handshake(rw io.ReadWriter) (string, error) {
+func readSocks5Request(rw io.ReadWriter) (string, error) {
 	header := make([]byte, 3)
 	if _, err := io.ReadFull(rw, header[:2]); err != nil {
 		return "", err
@@ -257,14 +324,15 @@ func socks5Handshake(rw io.ReadWriter) (string, error) {
 	}
 
 	if cmd != cmdConnect {
-		_, _ = rw.Write([]byte{socks5Version, 7, 0, 1, 0, 0, 0, 0, 0, 0})
+		_ = replySocks5(rw, socks5ReplyCmdNotSupported)
 		return "", errors.New("SOCKS5 command not supported")
 	}
-
-	if _, err := rw.Write([]byte{socks5Version, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
-		return "", err
-	}
 	return target, nil
+}
+
+func replySocks5(w io.Writer, replyCode byte) error {
+	_, err := w.Write([]byte{socks5Version, replyCode, 0, 1, 0, 0, 0, 0, 0, 0})
+	return err
 }
 
 func readSocks5Addr(r io.Reader) (string, error) {
@@ -309,7 +377,7 @@ func readSocks5Addr(r io.Reader) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-func socks4Handshake(br *bufio.Reader, w io.Writer) (string, error) {
+func readSocks4Request(br *bufio.Reader, w io.Writer) (string, error) {
 	var header [8]byte
 	if _, err := io.ReadFull(br, header[:]); err != nil {
 		return "", err
@@ -337,18 +405,19 @@ func socks4Handshake(br *bufio.Reader, w io.Writer) (string, error) {
 	}
 
 	if cmd != cmdConnect {
-		_, _ = w.Write([]byte{0, socks4ReplyRejected, 0, 0, 0, 0, 0, 0})
+		_ = replySocks4(w, socks4ReplyRejected)
 		return "", errors.New("SOCKS4 command not supported")
 	}
 	if port == 0 || host == "" {
-		_, _ = w.Write([]byte{0, socks4ReplyRejected, 0, 0, 0, 0, 0, 0})
+		_ = replySocks4(w, socks4ReplyRejected)
 		return "", errors.New("invalid SOCKS4 target address")
 	}
-
-	if _, err := w.Write([]byte{0, socks4ReplyGranted, 0, 0, 0, 0, 0, 0}); err != nil {
-		return "", err
-	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func replySocks4(w io.Writer, replyCode byte) error {
+	_, err := w.Write([]byte{0, replyCode, 0, 0, 0, 0, 0, 0})
+	return err
 }
 
 func readSocks4String(br *bufio.Reader, maxLen int) (string, error) {

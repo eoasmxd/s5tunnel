@@ -148,3 +148,48 @@ msgstr "远端 DNS 服务器地址，格式为 IP:PORT（例如总部内网 DNS 
 msgid "Upstream DNS server must be specified when DNS2SOCKS is enabled."
 msgstr "启用 DNS2SOCKS 时必须填写上游 DNS 服务器。"
 
+msgid "Fail Threshold"
+msgstr "判死失败阈值"
+
+msgid "Consecutive tunnel failures before temporarily disabling a server (default: 10)."
+msgstr "连续隧道连接失败达到此次数后暂时关闭对应服务端（默认 10）。"
+
+msgid "Probe Interval"
+msgstr "探活间隔"
+
+msgid "PAC probe interval for offline servers (default: 5m, at least 10s, e.g. 5m or 300)."
+msgstr "离线服务端发起 PAC 探活的时间间隔（默认 5m，至少 10 秒，例如 5m 或 300）。"
+
+msgid "Probe interval must be at least 10s (e.g. 5m, 300s, or 300)."
+msgstr "探活间隔至少需为 10 秒（例如 5m、300s 或 300）。"
+
+msgid "At least one enabled server must be configured."
+msgstr "至少需配置并启用一个服务端。"
+
+msgid "Servers"
+msgstr "服务端列表"
+
+msgid "Configure remote S5Tunnel servers. Traffic is routed by server PAC specificity and priority (smaller value means higher priority)."
+msgstr "配置远端 S5Tunnel 服务端。流量将按服务端下发的 PAC 匹配精确度与优先级（数值越小优先级越高）进行路由。"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "Server name cannot be empty or contain spaces, '/', '[', or ']'."
+msgstr "服务端名称不能为空，且不能包含空格、'/'、'[' 或 ']'。"
+
+msgid "Duplicate server name: "
+msgstr "服务端名称重复："
+
+msgid "Server address cannot be empty or contain spaces."
+msgstr "服务端地址不能为空且不能包含空格。"
+
+msgid "Server address should not include port; use Server Port instead."
+msgstr "服务端地址不能包含端口，请在服务端端口中填写。"
+
+msgid "Verify TLS"
+msgstr "校验 TLS"
+
+msgid "Priority"
+msgstr "优先级"
+

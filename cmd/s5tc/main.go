@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -26,18 +27,7 @@ func main() {
 		log.Fatalf("load config failed %s: %v", *confPath, err)
 	}
 
-	go func() {
-		rules, err := tunnel.FetchServerPAC(cfg)
-		if err != nil {
-			log.Printf("startup server probe failed %s: %v", cfg.ServerAddr, err)
-			return
-		}
-		if rules.IsEmpty() {
-			log.Printf("startup server probe ok: %s", cfg.ServerAddr)
-			return
-		}
-		log.Printf("startup server probe ok: %s (server pac loaded)", cfg.ServerAddr)
-	}()
+	cfg.Manager.Start(context.Background(), nil)
 
 	var wg sync.WaitGroup
 	if cfg.LocalAddr != "" {
@@ -90,5 +80,5 @@ func handleRedir(conn net.Conn, cfg tunnel.ClientConfig) {
 		log.Printf("redir get original dst failed: %v", err)
 		return
 	}
-	tunnel.ForwardTarget(conn, target, cfg)
+	tunnel.ForwardRedirTarget(conn, target, cfg)
 }

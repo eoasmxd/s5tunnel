@@ -9,17 +9,29 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
+const (
+	DefaultFailThreshold = 10
+	DefaultProbeInterval = 5 * time.Minute
+	minProbeInterval     = 10 * time.Second
+)
+
+type ServerProfile struct {
+	Name       string
+	ServerAddr string
+	Token      string
+	TLSVerify  bool
+	Priority   int
+	Order      int
+}
+
 type ClientConfig struct {
-	LocalAddr      string
-	RedirAddr      string
-	ServerAddr     string
-	Token          string
-	TLSVerify      bool
-	PACFile        string
-	PACStore       *PACStore
-	OnTunnelStatus func(error)
+	LocalAddr string
+	RedirAddr string
+	PACFile   string
+	Manager   *ServerManager
 }
 
 type ServerConfig struct {
@@ -31,54 +43,167 @@ type ServerConfig struct {
 }
 
 func LoadClientConfig(path string) (ClientConfig, error) {
-	sec, err := parseCommonIni(path)
+	sections, err := parseIniSections(path)
 	if err != nil {
 		return ClientConfig{}, err
 	}
 
-	serverHost, err := validateHostOnly("server_addr", "server_port", sec["server_addr"])
-	if err != nil {
-		return ClientConfig{}, err
-	}
-	if serverHost == "" {
-		return ClientConfig{}, errors.New("server_addr cannot be empty")
-	}
-	serverPort, err := parseRequiredPort("server_port", sec["server_port"], 3017)
-	if err != nil {
-		return ClientConfig{}, err
-	}
-
-	localAddr, err := parseOptionalListenAddr("local_addr", "local_port", sec["local_addr"], sec["local_port"], "127.0.0.1")
-	if err != nil {
-		return ClientConfig{}, err
-	}
-	redirAddr, err := parseOptionalListenAddr("redir_addr", "redir_port", sec["redir_addr"], sec["redir_port"], "0.0.0.0")
-	if err != nil {
-		return ClientConfig{}, err
-	}
-
-	tlsVerify := false
-	if raw := strings.TrimSpace(sec["tls_verify"]); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			return ClientConfig{}, fmt.Errorf("invalid tls_verify: %s", raw)
+	var (
+		common         map[string]string
+		serverSections []iniSection
+		seenServers    = make(map[string]struct{})
+	)
+	for _, sec := range sections {
+		if sec.Name == "common" {
+			common = sec.Values
+			continue
 		}
-		tlsVerify = v
+		if !strings.HasPrefix(sec.Name, "server.") {
+			return ClientConfig{}, fmt.Errorf("unsupported section [%s]", sec.Name)
+		}
+		serverName := strings.TrimSpace(sec.Name[len("server."):])
+		if serverName == "" || strings.ContainsAny(serverName, "/ \t") {
+			return ClientConfig{}, fmt.Errorf("invalid server section name [%s]", sec.Name)
+		}
+		if _, exists := seenServers[serverName]; exists {
+			return ClientConfig{}, fmt.Errorf("duplicate server name %q", serverName)
+		}
+		seenServers[serverName] = struct{}{}
+		serverSections = append(serverSections, iniSection{Name: serverName, Values: sec.Values})
+	}
+	if common == nil {
+		return ClientConfig{}, errors.New("missing [common] section")
 	}
 
+	localAddr, err := parseOptionalListenAddr("local_addr", "local_port", common["local_addr"], common["local_port"], "127.0.0.1")
+	if err != nil {
+		return ClientConfig{}, err
+	}
+	redirAddr, err := parseOptionalListenAddr("redir_addr", "redir_port", common["redir_addr"], common["redir_port"], "0.0.0.0")
+	if err != nil {
+		return ClientConfig{}, err
+	}
+
+	failThreshold, err := parseFailThreshold(common["fail_threshold"])
+	if err != nil {
+		return ClientConfig{}, err
+	}
+	probeInterval, err := parseProbeInterval(common["probe_interval"])
+	if err != nil {
+		return ClientConfig{}, err
+	}
+
+	var servers []ServerProfile
+	if strings.TrimSpace(common["server_addr"]) != "" {
+		if _, exists := seenServers["default"]; exists {
+			return ClientConfig{}, fmt.Errorf("duplicate server name %q", "default")
+		}
+		profile, err := parseServerProfile("default", common, 0)
+		if err != nil {
+			return ClientConfig{}, err
+		}
+		servers = append(servers, profile)
+	}
+	for _, sec := range serverSections {
+		profile, err := parseServerProfile(sec.Name, sec.Values, len(servers))
+		if err != nil {
+			return ClientConfig{}, err
+		}
+		servers = append(servers, profile)
+	}
+	if len(servers) == 0 {
+		profile, err := parseServerProfile("default", common, 0)
+		if err != nil {
+			return ClientConfig{}, err
+		}
+		servers = []ServerProfile{profile}
+	}
+
+	pacFile := filepath.Join(filepath.Dir(path), "pac.ini")
 	cfg := ClientConfig{
-		LocalAddr:  localAddr,
-		RedirAddr:  redirAddr,
-		ServerAddr: net.JoinHostPort(serverHost, strconv.Itoa(serverPort)),
-		Token:      sec["token"],
-		TLSVerify:  tlsVerify,
-		PACFile:    filepath.Join(filepath.Dir(path), "pac.ini"),
-		PACStore:   NewPACStore(),
+		LocalAddr: localAddr,
+		RedirAddr: redirAddr,
+		PACFile:   pacFile,
+		Manager:   NewServerManager(servers, pacFile, failThreshold, probeInterval),
 	}
 	if cfg.LocalAddr == "" && cfg.RedirAddr == "" {
 		cfg.LocalAddr = "127.0.0.1:1080"
 	}
 	return cfg, nil
+}
+
+func parseServerProfile(name string, values map[string]string, order int) (ServerProfile, error) {
+	serverHost, err := validateHostOnly("server_addr", "server_port", values["server_addr"])
+	if err != nil {
+		return ServerProfile{}, err
+	}
+	if serverHost == "" {
+		return ServerProfile{}, fmt.Errorf("server_addr cannot be empty in [%s]", name)
+	}
+	serverPort, err := parseRequiredPort("server_port", values["server_port"], 3017)
+	if err != nil {
+		return ServerProfile{}, err
+	}
+
+	tlsVerify := false
+	if raw := strings.TrimSpace(values["tls_verify"]); raw != "" {
+		verified, err := strconv.ParseBool(raw)
+		if err != nil {
+			return ServerProfile{}, fmt.Errorf("invalid tls_verify in [%s]: %s", name, raw)
+		}
+		tlsVerify = verified
+	}
+
+	priority := 0
+	if raw := strings.TrimSpace(values["priority"]); raw != "" {
+		parsedPriority, err := strconv.Atoi(raw)
+		if err != nil {
+			return ServerProfile{}, fmt.Errorf("invalid priority in [%s]: %s", name, raw)
+		}
+		priority = parsedPriority
+	}
+
+	return ServerProfile{
+		Name:       name,
+		ServerAddr: net.JoinHostPort(serverHost, strconv.Itoa(serverPort)),
+		Token:      values["token"],
+		TLSVerify:  tlsVerify,
+		Priority:   priority,
+		Order:      order,
+	}, nil
+}
+
+func parseFailThreshold(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultFailThreshold, nil
+	}
+	threshold, err := strconv.Atoi(raw)
+	if err != nil || threshold < 1 {
+		return 0, fmt.Errorf("invalid fail_threshold: %s", raw)
+	}
+	return threshold, nil
+}
+
+func parseProbeInterval(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultProbeInterval, nil
+	}
+	var interval time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		interval = time.Duration(secs) * time.Second
+	} else {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, fmt.Errorf("invalid probe_interval: %s", raw)
+		}
+		interval = parsed
+	}
+	if interval < minProbeInterval {
+		return 0, fmt.Errorf("probe_interval must be at least %s: %s", minProbeInterval, raw)
+	}
+	return interval, nil
 }
 
 // NormalizeLocalAddr 将通配监听地址转换为本机可连接地址。
@@ -187,13 +312,22 @@ func parseOptionalListenAddr(addrKey, portKey, rawAddr, rawPort, defaultHost str
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
-func parseCommonIni(path string) (map[string]string, error) {
+type iniSection struct {
+	Name   string
+	Values map[string]string
+}
+
+func parseIniSections(path string) ([]iniSection, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	sections := make(map[string]map[string]string)
-	current := ""
+
+	var (
+		sections     []iniSection
+		seenSections = make(map[string]struct{})
+		currentIndex = -1
+	)
 
 	scanner := bufio.NewScanner(strings.NewReader(string(b)))
 	lineNum := 0
@@ -204,16 +338,22 @@ func parseCommonIni(path string) (map[string]string, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			current = strings.TrimSpace(line[1 : len(line)-1])
-			if current == "" {
+			name := strings.TrimSpace(line[1 : len(line)-1])
+			if name == "" {
 				return nil, fmt.Errorf("empty section name at line %d", lineNum)
 			}
-			if _, ok := sections[current]; !ok {
-				sections[current] = make(map[string]string)
+			if _, exists := seenSections[name]; exists {
+				return nil, fmt.Errorf("duplicate section [%s] at line %d", name, lineNum)
 			}
+			seenSections[name] = struct{}{}
+			sections = append(sections, iniSection{
+				Name:   name,
+				Values: make(map[string]string),
+			})
+			currentIndex = len(sections) - 1
 			continue
 		}
-		if current == "" {
+		if currentIndex < 0 {
 			return nil, fmt.Errorf("key outside section at line %d", lineNum)
 		}
 		idx := strings.IndexByte(line, '=')
@@ -222,16 +362,25 @@ func parseCommonIni(path string) (map[string]string, error) {
 		}
 		key := strings.TrimSpace(line[:idx])
 		val := stripInlineComment(strings.TrimSpace(line[idx+1:]))
-		sections[current][key] = val
+		sections[currentIndex].Values[key] = val
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	common, ok := sections["common"]
-	if !ok {
-		return nil, errors.New("missing [common] section")
+	return sections, nil
+}
+
+func parseCommonIni(path string) (map[string]string, error) {
+	sections, err := parseIniSections(path)
+	if err != nil {
+		return nil, err
 	}
-	return common, nil
+	for _, sec := range sections {
+		if sec.Name == "common" {
+			return sec.Values, nil
+		}
+	}
+	return nil, errors.New("missing [common] section")
 }
 
 func stripInlineComment(s string) string {

@@ -136,13 +136,82 @@ collect_uci_list() {
 	printf '%s\n' "$1" >> "$UCI_LIST_FILE"
 }
 
+collect_server_section() {
+	local section="$1"
+	local srv_enabled srv_name srv_addr srv_port srv_token srv_tls_verify srv_priority srv_tls_value
+
+	config_get_bool srv_enabled "$section" enabled 1
+	if [ "$srv_enabled" != "1" ]; then
+		return 0
+	fi
+
+	config_get srv_name "$section" name ""
+	config_get srv_addr "$section" server_addr ""
+	config_get srv_port "$section" server_port "3017"
+	config_get srv_token "$section" token ""
+	config_get_bool srv_tls_verify "$section" tls_verify 0
+	config_get srv_priority "$section" priority "0"
+
+	srv_name="$(printf '%s' "$srv_name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	srv_addr="$(printf '%s' "$srv_addr" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	srv_port="$(printf '%s' "$srv_port" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	srv_priority="$(printf '%s' "$srv_priority" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+	[ -n "$srv_port" ] || srv_port="3017"
+	[ -n "$srv_priority" ] || srv_priority="0"
+
+	if [ -z "$srv_addr" ] || [ -z "$srv_port" ]; then
+		[ -n "${SERVER_CONF_TMP:-}" ] && logger -t s5tunnel -p daemon.warn "skipping server section '$section' with empty address or port"
+		return 0
+	fi
+
+	if [ -z "$srv_name" ]; then
+		while :; do
+			SERVER_SECTION_INDEX=$((SERVER_SECTION_INDEX + 1))
+			srv_name="server_${SERVER_SECTION_INDEX}"
+			grep -Fxq -- "$srv_name" "$SEEN_SERVER_NAMES_FILE" 2>/dev/null || break
+		done
+	fi
+
+	case "$srv_name" in
+		*[[:space:]/]*|*"["*|*"]"*)
+			[ -n "${SERVER_CONF_TMP:-}" ] && logger -t s5tunnel -p daemon.warn "skipping server with invalid name: $srv_name"
+			return 0
+			;;
+	esac
+
+	if grep -Fxq -- "$srv_name" "$SEEN_SERVER_NAMES_FILE" 2>/dev/null; then
+		[ -n "${SERVER_CONF_TMP:-}" ] && logger -t s5tunnel -p daemon.warn "skipping duplicate server name: $srv_name"
+		return 0
+	fi
+	printf '%s\n' "$srv_name" >> "$SEEN_SERVER_NAMES_FILE"
+
+	if [ -n "${SERVER_ADDR_LIST_FILE:-}" ]; then
+		printf '%s\n' "$srv_addr" >> "$SERVER_ADDR_LIST_FILE"
+	fi
+
+	if [ -n "${SERVER_CONF_TMP:-}" ]; then
+		[ "$srv_tls_verify" = "1" ] && srv_tls_value="true" || srv_tls_value="false"
+
+		{
+			printf '\n[server.%s]\n' "$srv_name"
+			printf 'server_addr = %s\n' "$srv_addr"
+			printf 'server_port = %s\n' "$srv_port"
+			printf 'token = %s\n' "$srv_token"
+			printf 'tls_verify = %s\n' "$srv_tls_value"
+			printf 'priority = %s\n' "$srv_priority"
+		} >> "$SERVER_CONF_TMP"
+
+		ENABLED_SERVER_COUNT=$((ENABLED_SERVER_COUNT + 1))
+	fi
+}
+
 fw_start() {
-	local server_addr redir_port lan_if redir_mode bypass_private reject_quic self_proxy masquerade
-	local server_ips enable_self iface bypass_list_file proxy_list_file
+	local redir_port lan_if redir_mode bypass_private reject_quic self_proxy masquerade
+	local server_hosts host resolved server_ips unresolved_hosts enable_self iface bypass_list_file proxy_list_file
 
 	fw_stop
 
-	config_get server_addr main server_addr ""
 	config_get redir_port main redir_port "1081"
 	config_get lan_if main lan_if ""
 	config_get redir_mode main redir_mode "subnet"
@@ -168,14 +237,39 @@ fw_start() {
 		iptables -t nat -A POSTROUTING -j S5TUNNEL_MASQ
 	fi
 
+	SERVER_CONF_TMP=""
+	SERVER_ADDR_LIST_FILE="/tmp/s5tunnel_server_addrs.$$"
+	SEEN_SERVER_NAMES_FILE="/tmp/s5tunnel_fw_server_names.$$"
+	SERVER_SECTION_INDEX=0
+	: > "$SERVER_ADDR_LIST_FILE"
+	: > "$SEEN_SERVER_NAMES_FILE"
+	config_foreach collect_server_section server
+	server_hosts="$(awk '!seen[$0]++' "$SERVER_ADDR_LIST_FILE")"
+	rm -f "$SERVER_ADDR_LIST_FILE" "$SEEN_SERVER_NAMES_FILE"
+
 	server_ips=""
-	if [ -n "$server_addr" ]; then
-		server_ips="$(resolve_server_ips "$server_addr" || true)"
-	fi
+	unresolved_hosts=""
+	for host in $server_hosts; do
+		resolved="$(resolve_server_ips "$host" || true)"
+		if [ -n "$resolved" ]; then
+			if [ -n "$server_ips" ]; then
+				server_ips="$server_ips
+$resolved"
+			else
+				server_ips="$resolved"
+			fi
+		else
+			if [ -n "$unresolved_hosts" ]; then
+				unresolved_hosts="$unresolved_hosts, $host"
+			else
+				unresolved_hosts="$host"
+			fi
+		fi
+	done
 
 	enable_self="$self_proxy"
-	if [ -n "$server_addr" ] && [ -z "$server_ips" ]; then
-		logger -t s5tunnel -p daemon.warn "failed to resolve IPv4 for server_addr ($server_addr)"
+	if [ -n "$unresolved_hosts" ]; then
+		logger -t s5tunnel -p daemon.warn "failed to resolve IPv4 for server_addr ($unresolved_hosts)"
 		if [ "$enable_self" = "1" ]; then
 			logger -t s5tunnel -p daemon.warn "self_proxy disabled automatically to prevent routing loop"
 			enable_self="0"
@@ -277,8 +371,8 @@ EOF
 }
 
 start_service() {
-	local enabled server_addr server_port token tls_verify local_addr local_port redir_enabled redir_port
-	local local_enabled local_enabled_cfg tls_verify_value
+	local enabled fail_threshold probe_interval local_addr local_port redir_enabled redir_port
+	local local_enabled local_enabled_cfg
 	local dns_enabled dns_port dns_upstream dns2socks_bin socks_host
 
 	config_load s5tunnel
@@ -295,10 +389,8 @@ start_service() {
 		return 1
 	fi
 
-	config_get server_addr main server_addr ""
-	config_get server_port main server_port ""
-	config_get token main token ""
-	config_get_bool tls_verify main tls_verify 0
+	config_get fail_threshold main fail_threshold "10"
+	config_get probe_interval main probe_interval "5m"
 	config_get local_enabled_cfg main local_enabled ""
 	config_get local_addr main local_addr "0.0.0.0"
 	config_get local_port main local_port ""
@@ -308,10 +400,8 @@ start_service() {
 	config_get dns_port main dns_port "5335"
 	config_get dns_upstream main dns_upstream ""
 
-	if [ -z "$server_addr" ] || [ -z "$server_port" ]; then
-		logger -t s5tunnel -p daemon.err "server_addr and server_port must not be empty"
-		return 1
-	fi
+	[ -n "$fail_threshold" ] || fail_threshold="10"
+	[ -n "$probe_interval" ] || probe_interval="5m"
 
 	if [ -n "$local_enabled_cfg" ]; then
 		config_get_bool local_enabled main local_enabled 1
@@ -330,32 +420,47 @@ start_service() {
 		return 1
 	fi
 
-	[ "$tls_verify" = "1" ] && tls_verify_value="true" || tls_verify_value="false"
 	[ -n "$local_addr" ] || local_addr="0.0.0.0"
+
+	SERVER_ADDR_LIST_FILE=""
+	SERVER_CONF_TMP="/tmp/s5tunnel_servers.$$"
+	SEEN_SERVER_NAMES_FILE="/tmp/s5tunnel_server_names.$$"
+	ENABLED_SERVER_COUNT=0
+	SERVER_SECTION_INDEX=0
+	(
+		umask 077
+		: > "$SERVER_CONF_TMP"
+		: > "$SEEN_SERVER_NAMES_FILE"
+	)
+	config_foreach collect_server_section server
+
+	if [ "$ENABLED_SERVER_COUNT" -eq 0 ]; then
+		rm -f "$SERVER_CONF_TMP" "$SEEN_SERVER_NAMES_FILE" "$CONF_FILE"
+		fw_stop
+		clear_fw_include
+		logger -t s5tunnel -p daemon.err "no enabled server configured"
+		return 1
+	fi
 
 	mkdir -p /var/etc
 	(
 		umask 077
-		cat > "$CONF_FILE" <<-EOF
-		[common]
-		server_addr = $server_addr
-		server_port = $server_port
-		token = $token
-		tls_verify = $tls_verify_value
-		EOF
-		if [ "$local_enabled" = "1" ]; then
-			cat >> "$CONF_FILE" <<-EOF
-			local_addr = $local_addr
-			local_port = $local_port
-			EOF
-		fi
-		if [ "$redir_enabled" = "1" ]; then
-			cat >> "$CONF_FILE" <<-EOF
-			redir_addr = 0.0.0.0
-			redir_port = $redir_port
-			EOF
-		fi
+		{
+			printf '[common]\n'
+			printf 'fail_threshold = %s\n' "$fail_threshold"
+			printf 'probe_interval = %s\n' "$probe_interval"
+			if [ "$local_enabled" = "1" ]; then
+				printf 'local_addr = %s\n' "$local_addr"
+				printf 'local_port = %s\n' "$local_port"
+			fi
+			if [ "$redir_enabled" = "1" ]; then
+				printf 'redir_addr = 0.0.0.0\n'
+				printf 'redir_port = %s\n' "$redir_port"
+			fi
+			cat "$SERVER_CONF_TMP"
+		} > "$CONF_FILE"
 	)
+	rm -f "$SERVER_CONF_TMP" "$SEEN_SERVER_NAMES_FILE"
 
 	procd_open_instance s5tc
 	procd_set_param command "$S5TC_BIN" -c "$CONF_FILE"

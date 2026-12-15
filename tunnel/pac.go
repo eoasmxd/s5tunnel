@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -38,28 +37,6 @@ func (r PACRules) IsEmpty() bool {
 		len(r.ProxyDomains) == 0 &&
 		len(r.DirectNetworks) == 0 &&
 		len(r.DirectDomains) == 0
-}
-
-type PACStore struct {
-	mu     sync.RWMutex
-	server PACRules
-}
-
-func NewPACStore() *PACStore {
-	return &PACStore{}
-}
-
-func (s *PACStore) SetServerRules(rules PACRules) {
-	s.mu.Lock()
-	s.server = rules
-	s.mu.Unlock()
-}
-
-func (s *PACStore) ServerRules() PACRules {
-	s.mu.RLock()
-	rules := s.server
-	s.mu.RUnlock()
-	return rules
 }
 
 // LoadPACFile 读取并解析指定的 pac.ini 文件，文件不存在时返回空规则。
@@ -211,33 +188,10 @@ func parsePACRuleEntry(raw string) (PACNetwork, string, bool, error) {
 	return PACNetwork{}, domain, false, nil
 }
 
-// HasLocalPAC 判断本地 pac.ini 是否存在且包含有效规则。
-// HasLocalPAC reports whether the local pac.ini exists and contains non-empty rules.
-func HasLocalPAC(cfg ClientConfig) bool {
-	if strings.TrimSpace(cfg.PACFile) == "" {
-		return false
-	}
-	info, err := os.Stat(cfg.PACFile)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	rules, err := LoadPACFile(cfg.PACFile)
-	return err == nil && !rules.IsEmpty()
-}
-
-// HasPAC 判断本地或服务端是否存在可用的 PAC 规则。
-// HasPAC reports whether usable PAC rules exist locally or from the server.
-func HasPAC(cfg ClientConfig) bool {
-	if HasLocalPAC(cfg) {
-		return true
-	}
-	return cfg.PACStore != nil && !cfg.PACStore.ServerRules().IsEmpty()
-}
-
-// FetchServerPAC 从服务端拉取集中维护的 PAC 规则并缓存到客户端 PACStore。
-// FetchServerPAC fetches centralized PAC rules from the server and caches them in PACStore.
-func FetchServerPAC(cfg ClientConfig) (PACRules, error) {
-	tlsConn, err := ConnectServerWithTLS(cfg.ServerAddr, cfg.TLSVerify)
+// FetchServerPACByProfile 从指定服务端拉取集中维护的 PAC 规则。
+// FetchServerPACByProfile fetches centralized PAC rules from the specified server profile.
+func FetchServerPACByProfile(server ServerProfile) (PACRules, error) {
+	tlsConn, err := ConnectServerWithTLS(server.ServerAddr, server.TLSVerify)
 	if err != nil {
 		return PACRules{}, err
 	}
@@ -245,10 +199,10 @@ func FetchServerPAC(cfg ClientConfig) (PACRules, error) {
 
 	_ = tlsConn.SetDeadline(time.Now().Add(defaultDialTimeout))
 	ts := time.Now().Unix()
-	authKey := GetAuthKey(cfg.Token, ts)
+	authKey := GetAuthKey(server.Token, ts)
 	reqStr := fmt.Sprintf(
 		"GET /pac HTTP/1.1\r\nHost: %s\r\nX-Timestamp: %d\r\nX-Auth: %s\r\nConnection: close\r\n\r\n",
-		cfg.ServerAddr, ts, authKey,
+		server.ServerAddr, ts, authKey,
 	)
 	if _, err := io.WriteString(tlsConn, reqStr); err != nil {
 		return PACRules{}, err
@@ -283,10 +237,6 @@ func FetchServerPAC(cfg ClientConfig) (PACRules, error) {
 			return PACRules{}, fmt.Errorf("invalid server default action: %q", rules.DefaultAction)
 		}
 	}
-
-	if cfg.PACStore != nil {
-		cfg.PACStore.SetServerRules(rules)
-	}
 	return rules, nil
 }
 
@@ -298,11 +248,8 @@ func PACURL(cfg ClientConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var serverRules PACRules
-	if cfg.PACStore != nil {
-		serverRules = cfg.PACStore.ServerRules()
-	}
-	script, err := renderPACScript(localRules, serverRules, proxyAddr)
+	groups := collectServerPACGroups(cfg)
+	script, err := renderMultiPACScript(localRules, groups, proxyAddr)
 	if err != nil {
 		return "", err
 	}
@@ -310,89 +257,102 @@ func PACURL(cfg ClientConfig) (string, error) {
 	return fmt.Sprintf("http://%s/pac?hash=%s", proxyAddr, hex.EncodeToString(sum[:])), nil
 }
 
-func renderPACScript(local, server PACRules, proxyAddr string) (string, error) {
+func collectServerPACGroups(cfg ClientConfig) []ServerPACGroup {
+	if cfg.Manager != nil {
+		return cfg.Manager.AliveServerPACGroups()
+	}
+	return nil
+}
+
+type pacScriptGroup struct {
+	DefaultProxy bool           `json:"defaultProxy,omitempty"`
+	DirectNets   [][2]string    `json:"directNets"`
+	DirectDoms   map[string]int `json:"directDoms"`
+	ProxyNets    [][2]string    `json:"proxyNets"`
+	ProxyDoms    map[string]int `json:"proxyDoms"`
+}
+
+func renderMultiPACScript(local PACRules, groups []ServerPACGroup, proxyAddr string) (string, error) {
 	proxyStr, err := json.Marshal(fmt.Sprintf("PROXY %s; SOCKS5 %s; DIRECT", proxyAddr, proxyAddr))
 	if err != nil {
 		return "", err
 	}
 
-	defaultPolicy := local.DefaultAction
-	if defaultPolicy == "" {
-		defaultPolicy = server.DefaultAction
+	localDefault := strings.ToLower(strings.TrimSpace(local.DefaultAction))
+	if localDefault != "proxy" && localDefault != "direct" {
+		localDefault = ""
 	}
-	if defaultPolicy != "proxy" {
-		defaultPolicy = "direct"
-	}
-
-	localDirectNets, err := marshalNetworks(local.DirectNetworks)
-	if err != nil {
-		return "", err
-	}
-	localProxyNets, err := marshalNetworks(local.ProxyNetworks)
-	if err != nil {
-		return "", err
-	}
-	serverDirectNets, err := marshalNetworks(server.DirectNetworks)
-	if err != nil {
-		return "", err
-	}
-	serverProxyNets, err := marshalNetworks(server.ProxyNetworks)
+	localDefaultJSON, err := json.Marshal(localDefault)
 	if err != nil {
 		return "", err
 	}
 
-	localDirectDoms, err := marshalDomainMap(local.DirectDomains)
+	localDirectNets, err := json.Marshal(toNetworkPairs(local.DirectNetworks))
 	if err != nil {
 		return "", err
 	}
-	localProxyDoms, err := marshalDomainMap(local.ProxyDomains)
+	localProxyNets, err := json.Marshal(toNetworkPairs(local.ProxyNetworks))
 	if err != nil {
 		return "", err
 	}
-	serverDirectDoms, err := marshalDomainMap(server.DirectDomains)
+	localDirectDoms, err := json.Marshal(toDomainMap(local.DirectDomains))
 	if err != nil {
 		return "", err
 	}
-	serverProxyDoms, err := marshalDomainMap(server.ProxyDomains)
+	localProxyDoms, err := json.Marshal(toDomainMap(local.ProxyDomains))
 	if err != nil {
 		return "", err
 	}
 
-	defaultExpr := "direct"
-	if defaultPolicy == "proxy" {
-		defaultExpr = "proxy"
+	scriptGroups := make([]pacScriptGroup, 0, len(groups))
+	for _, group := range groups {
+		rules := group.Rules
+		defaultProxy := rules.DefaultAction == "proxy"
+		if !defaultProxy &&
+			len(rules.DirectNetworks) == 0 && len(rules.DirectDomains) == 0 &&
+			len(rules.ProxyNetworks) == 0 && len(rules.ProxyDomains) == 0 {
+			continue
+		}
+		scriptGroups = append(scriptGroups, pacScriptGroup{
+			DefaultProxy: defaultProxy,
+			DirectNets:   toNetworkPairs(rules.DirectNetworks),
+			DirectDoms:   toDomainMap(rules.DirectDomains),
+			ProxyNets:    toNetworkPairs(rules.ProxyNetworks),
+			ProxyDoms:    toDomainMap(rules.ProxyDomains),
+		})
+	}
+	serverGroupsJSON, err := json.Marshal(scriptGroups)
+	if err != nil {
+		return "", err
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "var proxy = %s;\r\n", proxyStr)
 	b.WriteString("var direct = 'DIRECT';\r\n")
-	fmt.Fprintf(&b, "var defaultAction = %s;\r\n", defaultExpr)
+	fmt.Fprintf(&b, "var localDefaultAction = %s;\r\n", localDefaultJSON)
 	fmt.Fprintf(&b, "var localDirectNetworks = %s;\r\n", localDirectNets)
 	fmt.Fprintf(&b, "var localDirectDomains = %s;\r\n", localDirectDoms)
 	fmt.Fprintf(&b, "var localProxyNetworks = %s;\r\n", localProxyNets)
 	fmt.Fprintf(&b, "var localProxyDomains = %s;\r\n", localProxyDoms)
-	fmt.Fprintf(&b, "var serverDirectNetworks = %s;\r\n", serverDirectNets)
-	fmt.Fprintf(&b, "var serverDirectDomains = %s;\r\n", serverDirectDoms)
-	fmt.Fprintf(&b, "var serverProxyNetworks = %s;\r\n", serverProxyNets)
-	fmt.Fprintf(&b, "var serverProxyDomains = %s;\r\n", serverProxyDoms)
+	fmt.Fprintf(&b, "var serverRuleGroups = %s;\r\n", serverGroupsJSON)
 	b.WriteString(pacScriptTemplate)
 	return b.String(), nil
 }
 
-func marshalNetworks(nets []PACNetwork) ([]byte, error) {
+func toNetworkPairs(nets []PACNetwork) [][2]string {
 	pairs := make([][2]string, len(nets))
 	for i, n := range nets {
 		pairs[i] = [2]string{n.Network, n.Mask}
 	}
-	return json.Marshal(pairs)
+	return pairs
 }
 
-func marshalDomainMap(domains []string) ([]byte, error) {
+func toDomainMap(domains []string) map[string]int {
 	m := make(map[string]int, len(domains))
 	for _, d := range domains {
 		m[d] = 1
 	}
-	return json.Marshal(m)
+	return m
 }
 
 const pacScriptTemplate = `var hasOwn = Object.prototype.hasOwnProperty;
@@ -463,19 +423,33 @@ function FindProxyForURL(url, host) {
     if (matchNetworks(host, localProxyNetworks) || matchDomainMap(host, localProxyDomains)) {
         return proxy;
     }
-    if (matchNetworks(host, serverDirectNetworks) || matchDomainMap(host, serverDirectDomains)) {
-        return direct;
+    var serverDefaultProxy = false;
+    for (var i = 0; i < serverRuleGroups.length; i++) {
+        var group = serverRuleGroups[i];
+        if (matchNetworks(host, group.directNets) || matchDomainMap(host, group.directDoms)) {
+            continue;
+        }
+        if (matchNetworks(host, group.proxyNets) || matchDomainMap(host, group.proxyDoms)) {
+            return proxy;
+        }
+        if (group.defaultProxy) {
+            serverDefaultProxy = true;
+        }
     }
-    if (matchNetworks(host, serverProxyNetworks) || matchDomainMap(host, serverProxyDomains)) {
+    if (localDefaultAction === 'proxy') {
         return proxy;
     }
-    return defaultAction;
+    if (localDefaultAction === 'direct') {
+        return direct;
+    }
+    return serverDefaultProxy ? proxy : direct;
 }
 `
 
 func handleLocalHTTP(w io.Writer, req *http.Request, cfg ClientConfig) {
 	path := req.URL.Path
-	if path != "/pac" && path != "/pac/local" && path != "/pac/server" {
+	isSingleServerPAC := strings.HasPrefix(path, "/pac/server/") && len(path) > len("/pac/server/")
+	if path != "/pac" && path != "/pac/local" && path != "/pac/server" && !isSingleServerPAC {
 		WriteHTTP404(w)
 		return
 	}
@@ -486,24 +460,22 @@ func handleLocalHTTP(w io.Writer, req *http.Request, cfg ClientConfig) {
 	}
 
 	var (
-		localRules  PACRules
-		serverRules PACRules
-		err         error
+		localRules PACRules
+		groups     []ServerPACGroup
+		err        error
 	)
 	proxyAddr := NormalizeLocalAddr(cfg.LocalAddr)
 
-	switch path {
-	case "/pac":
+	switch {
+	case path == "/pac":
 		localRules, err = LoadPACFile(cfg.PACFile)
 		if err != nil {
 			log.Printf("read local pac file failed %s: %v", cfg.PACFile, err)
 			writeHTTP500(w)
 			return
 		}
-		if cfg.PACStore != nil {
-			serverRules = cfg.PACStore.ServerRules()
-		}
-	case "/pac/local":
+		groups = collectServerPACGroups(cfg)
+	case path == "/pac/local":
 		if strings.TrimSpace(cfg.PACFile) == "" {
 			WriteHTTP404(w)
 			return
@@ -518,13 +490,23 @@ func handleLocalHTTP(w io.Writer, req *http.Request, cfg ClientConfig) {
 			writeHTTP500(w)
 			return
 		}
-	case "/pac/server":
-		if cfg.PACStore != nil {
-			serverRules = cfg.PACStore.ServerRules()
+	case path == "/pac/server":
+		groups = collectServerPACGroups(cfg)
+	case isSingleServerPAC:
+		if cfg.Manager == nil {
+			WriteHTTP404(w)
+			return
 		}
+		serverName := strings.TrimPrefix(path, "/pac/server/")
+		rules, found := cfg.Manager.ServerPACByName(serverName)
+		if !found {
+			WriteHTTP404(w)
+			return
+		}
+		groups = []ServerPACGroup{{Name: serverName, Rules: rules}}
 	}
 
-	body, err := renderPACScript(localRules, serverRules, proxyAddr)
+	body, err := renderMultiPACScript(localRules, groups, proxyAddr)
 	if err != nil {
 		log.Printf("render pac script failed: %v", err)
 		writeHTTP500(w)

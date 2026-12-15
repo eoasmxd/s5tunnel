@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -32,11 +33,9 @@ const (
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
-	nifInfo    = 0x00000010
-
-	niifWarning = 0x00000002
 
 	mfString    = 0x00000000
+	mfGrayed    = 0x00000001
 	mfChecked   = 0x00000008
 	mfSeparator = 0x00000800
 
@@ -48,10 +47,11 @@ const (
 	smCySmIcon     = 50
 	idiApplication = 32512
 
-	menuIDGlobal   = 1001
-	menuIDPAC      = 1002
-	menuIDDisabled = 1003
-	menuIDQuit     = 1004
+	menuIDGlobal     = 1001
+	menuIDPAC        = 1002
+	menuIDDisabled   = 1003
+	menuIDQuit       = 1004
+	menuIDServerBase = 2000
 )
 
 var (
@@ -132,6 +132,12 @@ type notifyIconDataW struct {
 
 var activeTray *trayApp
 
+type menuServerItem struct {
+	Name    string
+	Label   string
+	Enabled bool
+}
+
 type trayApp struct {
 	mu                sync.Mutex
 	hwnd              uintptr
@@ -140,19 +146,24 @@ type trayApp struct {
 	taskbarCreatedMsg uint32
 	mode              proxyMode
 	tip               string
-	hasPAC            func() bool
+	serverMenuItems   func() []menuServerItem
 	onModeChange      func(proxyMode) proxyMode
+	onToggleServer    func(string) proxyMode
+	hasEnabledServers func() bool
+	menuServerNames   []string
 	onExit            func()
 	cleanedUp         bool
 }
 
-func newTrayApp(initialMode proxyMode, tip string, hasPAC func() bool, onModeChange func(proxyMode) proxyMode, onExit func()) (*trayApp, error) {
+func newTrayApp(initialMode proxyMode, tip string, serverMenuItems func() []menuServerItem, onModeChange func(proxyMode) proxyMode, onToggleServer func(string) proxyMode, hasEnabledServers func() bool, onExit func()) (*trayApp, error) {
 	t := &trayApp{
-		mode:         initialMode,
-		tip:          tip,
-		hasPAC:       hasPAC,
-		onModeChange: onModeChange,
-		onExit:       onExit,
+		mode:              initialMode,
+		tip:               tip,
+		serverMenuItems:   serverMenuItems,
+		onModeChange:      onModeChange,
+		onToggleServer:    onToggleServer,
+		hasEnabledServers: hasEnabledServers,
+		onExit:            onExit,
 	}
 	activeTray = t
 
@@ -224,39 +235,6 @@ func (t *trayApp) updateState(mode proxyMode, tip string) {
 	t.notifyIcon(nimModify)
 }
 
-func (t *trayApp) updateTip(tip string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.cleanedUp || t.tip == tip {
-		return
-	}
-	t.tip = tip
-	t.notifyIcon(nimModify)
-}
-
-func (t *trayApp) showBalloon(tip, title, info string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.cleanedUp {
-		return
-	}
-	t.tip = tip
-	nid := notifyIconDataW{
-		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:             t.hwnd,
-		uID:              1,
-		uFlags:           nifMessage | nifIcon | nifTip | nifInfo,
-		uCallbackMessage: wmTrayIcon,
-		hIcon:            t.hIcon,
-		dwInfoFlags:      niifWarning,
-	}
-	setUTF16Fixed(&nid.szTip, t.tip)
-	setUTF16Buf(nid.szInfoTitle[:], title)
-	setUTF16Buf(nid.szInfo[:], info)
-	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
-	runtime.KeepAlive(&nid)
-}
-
 func (t *trayApp) notifyIcon(action uint32) {
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
@@ -271,13 +249,23 @@ func (t *trayApp) notifyIcon(action uint32) {
 	runtime.KeepAlive(&nid)
 }
 
-func (t *trayApp) pacEnabled() bool {
-	return t.hasPAC != nil && t.hasPAC()
-}
-
 func (t *trayApp) showContextMenu() {
+	var items []menuServerItem
+	if t.serverMenuItems != nil {
+		items = t.serverMenuItems()
+	}
+	anyEnabled := false
+	names := make([]string, len(items))
+	for i, item := range items {
+		names[i] = item.Name
+		if item.Enabled {
+			anyEnabled = true
+		}
+	}
+
 	t.mu.Lock()
 	mode := t.mode
+	t.menuServerNames = names
 	t.mu.Unlock()
 
 	hMenu, _, _ := procCreatePopupMenu.Call()
@@ -286,11 +274,19 @@ func (t *trayApp) showContextMenu() {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeGlobal), menuIDGlobal, ui.menuGlobal)
-	if t.pacEnabled() {
-		appendMenuItem(hMenu, mfString|checkedFlag(mode == modePAC), menuIDPAC, ui.menuPAC)
+	modeGrayFlag := uint32(0)
+	if !anyEnabled {
+		modeGrayFlag = mfGrayed
 	}
+	appendMenuItem(hMenu, mfString|modeGrayFlag|checkedFlag(mode == modeGlobal), menuIDGlobal, ui.menuGlobal)
+	appendMenuItem(hMenu, mfString|modeGrayFlag|checkedFlag(mode == modePAC), menuIDPAC, ui.menuPAC)
 	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeDisabled), menuIDDisabled, ui.menuDisabled)
+	if len(items) > 0 {
+		procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+		for i, item := range items {
+			appendMenuItem(hMenu, mfString|checkedFlag(item.Enabled), uint32(menuIDServerBase+i), strings.ReplaceAll(item.Label, "&", "&&"))
+		}
+	}
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	appendMenuItem(hMenu, mfString, menuIDQuit, ui.menuQuit)
 
@@ -363,10 +359,11 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				curMode := t.mode
 				t.mu.Unlock()
 
-				next := modeGlobal
-				if t.pacEnabled() {
-					next = modePAC
+				if curMode == modeDisabled && t.hasEnabledServers != nil && !t.hasEnabledServers() {
+					return 0
 				}
+
+				next := modePAC
 				if curMode != modeDisabled {
 					next = modeDisabled
 				}
@@ -403,6 +400,22 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			case menuIDQuit:
 				t.cleanup()
 				procDestroyWindow.Call(hwnd)
+			default:
+				if cmdID >= menuIDServerBase && t.onToggleServer != nil {
+					idx := int(cmdID - menuIDServerBase)
+					t.mu.Lock()
+					var serverName string
+					if idx >= 0 && idx < len(t.menuServerNames) {
+						serverName = t.menuServerNames[idx]
+					}
+					t.mu.Unlock()
+					if serverName != "" {
+						newMode := t.onToggleServer(serverName)
+						t.mu.Lock()
+						t.mode = newMode
+						t.mu.Unlock()
+					}
+				}
 			}
 			return 0
 		case wmClose:
@@ -515,13 +528,6 @@ func checkedFlag(checked bool) uint32 {
 }
 
 func setUTF16Fixed(dst *[128]uint16, s string) {
-	setUTF16Buf(dst[:], s)
-}
-
-func setUTF16Buf(dst []uint16, s string) {
-	if len(dst) == 0 {
-		return
-	}
 	u16, err := syscall.UTF16FromString(s)
 	if err != nil {
 		return
@@ -530,7 +536,7 @@ func setUTF16Buf(dst []uint16, s string) {
 	if n > len(dst) {
 		n = len(dst)
 	}
-	copy(dst, u16[:n])
+	copy(dst[:], u16[:n])
 	dst[len(dst)-1] = 0
 }
 

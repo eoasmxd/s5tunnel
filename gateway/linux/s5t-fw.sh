@@ -69,6 +69,38 @@ read_s5tc_ini() {
 	' "$S5TC_CONF"
 }
 
+read_s5tc_server_addrs() {
+	[ -f "$S5TC_CONF" ] || return 0
+	awk '
+		BEGIN { in_server_section = 0 }
+		{
+			gsub(/\r/, "")
+			line = $0
+			sub(/^[ \t]+/, "", line)
+			sub(/[ \t]+$/, "", line)
+			if (line == "" || line ~ /^[#;]/) next
+			if (line ~ /^\[.*\]$/) {
+				section = substr(line, 2, length(line) - 2)
+				gsub(/^[ \t]+|[ \t]+$/, "", section)
+				in_server_section = (section == "common" || section ~ /^server\./)
+				next
+			}
+			if (!in_server_section) next
+			pos = index(line, "=")
+			if (pos == 0) next
+			cfg_key = substr(line, 1, pos - 1)
+			cfg_val = substr(line, pos + 1)
+			gsub(/^[ \t]+|[ \t]+$/, "", cfg_key)
+			gsub(/^[ \t]+|[ \t]+$/, "", cfg_val)
+			sub(/[ \t]+[#;].*$/, "", cfg_val)
+			gsub(/[ \t]+$/, "", cfg_val)
+			if (cfg_key == "server_addr" && cfg_val != "" && !seen[cfg_val]++) {
+				print cfg_val
+			}
+		}
+	' "$S5TC_CONF"
+}
+
 detect_fw_backend() {
 	if [ "$FW_BACKEND" != "auto" ]; then
 		printf '%s\n' "$FW_BACKEND"
@@ -475,18 +507,37 @@ do_start() {
 		echo "s5t-fw: redir_port is disabled or missing (check REDIR_PORT in $GATEWAY_CONF or $S5TC_CONF)" >&2
 		exit 1
 	fi
-	server_host="${SERVER_ADDR:-}"
-	if [ -z "$server_host" ]; then
-		server_host="$(read_s5tc_ini server_addr)"
-	fi
 	server_ips=""
-	if [ -n "$server_host" ]; then
-		server_ips="$(resolve_server_ips "$server_host" || true)"
+	unresolved_hosts=""
+	if [ -n "${SERVER_ADDR:-}" ]; then
+		server_ips="$(resolve_server_ips "$SERVER_ADDR" || true)"
+		if [ -z "$server_ips" ]; then
+			unresolved_hosts="$SERVER_ADDR"
+		fi
+	else
+		server_hosts="$(read_s5tc_server_addrs)"
+		for host in $server_hosts; do
+			resolved="$(resolve_server_ips "$host" || true)"
+			if [ -n "$resolved" ]; then
+				if [ -n "$server_ips" ]; then
+					server_ips="$server_ips
+$resolved"
+				else
+					server_ips="$resolved"
+				fi
+			else
+				if [ -n "$unresolved_hosts" ]; then
+					unresolved_hosts="$unresolved_hosts, $host"
+				else
+					unresolved_hosts="$host"
+				fi
+			fi
+		done
 	fi
 
 	enable_self="$SELF_PROXY"
-	if [ -n "$server_host" ] && [ -z "$server_ips" ]; then
-		echo "s5t-fw: warning: failed to resolve server_addr ($server_host)" >&2
+	if [ -n "$unresolved_hosts" ]; then
+		echo "s5t-fw: warning: failed to resolve server_addr ($unresolved_hosts)" >&2
 		if [ "$enable_self" = "1" ]; then
 			echo "s5t-fw: disabling SELF_PROXY to prevent routing loop" >&2
 			enable_self="0"
