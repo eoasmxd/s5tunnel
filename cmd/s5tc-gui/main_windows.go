@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
@@ -64,35 +65,11 @@ func main() {
 
 	var (
 		statusMu     sync.Mutex
+		modeApplyMu  sync.Mutex
 		tray         *trayApp
+		intendedMode proxyMode
 		currentMode  proxyMode
-		connStatus   = ui.statusChecking
-		balloonShown bool
 	)
-	reportStatus := func(err error) {
-		shortStatus, detail := ui.tunnelStatus(tunnel.ClassifyTunnelError(err))
-
-		statusMu.Lock()
-		mode := currentMode
-		t := tray
-		connStatus = shortStatus
-		shouldNotify := err != nil && !balloonShown && t != nil
-		if shouldNotify {
-			balloonShown = true
-		}
-		statusMu.Unlock()
-
-		if t == nil {
-			return
-		}
-		tip := formatTrayTip(mode, cfg, shortStatus)
-		if shouldNotify {
-			t.showBalloon(tip, ui.balloonTitle, detail)
-		} else {
-			t.updateTip(tip)
-		}
-	}
-	cfg.OnTunnelStatus = reportStatus
 
 	ln, err := net.Listen("tcp", cfg.LocalAddr)
 	if err != nil {
@@ -125,19 +102,44 @@ func main() {
 		return sysProxy.apply(mode, proxyEndpoint, pacURL)
 	}
 
-	statusMu.Lock()
-	var hasSavedMode bool
-	currentMode, hasSavedMode = resolveInitialMode(stateFileName)
-	if err := applyMode(currentMode); err != nil {
-		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSetSysProxy, err))
-		currentMode = modeDisabled
+	savedMode, disabledServers := loadGUIState(stateFileName)
+	cfg.Manager.SetDisabledServers(disabledServers)
+
+	effectiveMode := savedMode
+	if !cfg.Manager.HasEnabledServer() {
+		effectiveMode = modeDisabled
 	}
+	if err := applyMode(effectiveMode); err != nil {
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSetSysProxy, err))
+		effectiveMode = modeDisabled
+	}
+
+	statusMu.Lock()
+	intendedMode = savedMode
+	currentMode = effectiveMode
 	initMode := currentMode
-	initStatus := connStatus
 	statusMu.Unlock()
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	onModeChange := func(next proxyMode) proxyMode {
+		modeApplyMu.Lock()
+		if ctx.Err() != nil {
+			modeApplyMu.Unlock()
+			statusMu.Lock()
+			mode := currentMode
+			statusMu.Unlock()
+			return mode
+		}
+		if next != modeDisabled && !cfg.Manager.HasEnabledServer() {
+			modeApplyMu.Unlock()
+			statusMu.Lock()
+			mode := currentMode
+			statusMu.Unlock()
+			return mode
+		}
 		if err := applyMode(next); err != nil {
+			modeApplyMu.Unlock()
 			showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSwitchProxy, err))
 			statusMu.Lock()
 			mode := currentMode
@@ -145,26 +147,106 @@ func main() {
 			return mode
 		}
 		statusMu.Lock()
+		intendedMode = next
 		currentMode = next
-		status := connStatus
 		t := tray
 		statusMu.Unlock()
+		disabled := cfg.Manager.DisabledServerNames()
+		modeApplyMu.Unlock()
 
-		_ = saveProxyMode(stateFileName, next)
+		_ = saveGUIState(stateFileName, next, disabled)
 		if t != nil {
-			t.updateState(next, formatTrayTip(next, cfg, status))
+			t.updateState(next, formatTrayTip(next, cfg))
 		}
 		return next
 	}
 
+	onToggleServer := func(name string) proxyMode {
+		modeApplyMu.Lock()
+		if ctx.Err() != nil {
+			modeApplyMu.Unlock()
+			statusMu.Lock()
+			mode := currentMode
+			statusMu.Unlock()
+			return mode
+		}
+
+		wasAnyEnabled := cfg.Manager.HasEnabledServer()
+		_, stateChanged, ok := cfg.Manager.ToggleServer(ctx, name)
+		if !ok {
+			modeApplyMu.Unlock()
+			statusMu.Lock()
+			mode := currentMode
+			statusMu.Unlock()
+			return mode
+		}
+
+		hasAnyEnabled := cfg.Manager.HasEnabledServer()
+		statusMu.Lock()
+		curMode := currentMode
+		targetMode := intendedMode
+		t := tray
+		statusMu.Unlock()
+
+		nextMode := curMode
+		if !hasAnyEnabled && curMode != modeDisabled {
+			nextMode = modeDisabled
+		} else if !wasAnyEnabled && hasAnyEnabled && curMode == modeDisabled && targetMode != modeDisabled {
+			nextMode = targetMode
+		}
+
+		var applyErr error
+		if nextMode != curMode {
+			applyErr = applyMode(nextMode)
+			if applyErr == nil {
+				statusMu.Lock()
+				currentMode = nextMode
+				statusMu.Unlock()
+			}
+		} else if stateChanged && nextMode == modePAC {
+			_ = applyMode(modePAC)
+		}
+
+		statusMu.Lock()
+		finalMode := currentMode
+		saveMode := intendedMode
+		statusMu.Unlock()
+		disabled := cfg.Manager.DisabledServerNames()
+		modeApplyMu.Unlock()
+
+		_ = saveGUIState(stateFileName, saveMode, disabled)
+		if applyErr != nil {
+			showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSwitchProxy, applyErr))
+			return finalMode
+		}
+		if t != nil && finalMode != curMode {
+			t.updateState(finalMode, formatTrayTip(finalMode, cfg))
+		}
+		return finalMode
+	}
+
 	onExit := func() {
+		modeApplyMu.Lock()
+		cancel()
 		_ = sysProxy.apply(modeDisabled, "", "")
+		modeApplyMu.Unlock()
 		_ = ln.Close()
 	}
 
-	createdTray, err := newTrayApp(initMode, formatTrayTip(initMode, cfg, initStatus), func() bool {
-		return tunnel.HasPAC(cfg)
-	}, onModeChange, onExit)
+	serverMenuItems := func() []menuServerItem {
+		statuses := cfg.Manager.ServerStatuses()
+		items := make([]menuServerItem, 0, len(statuses))
+		for _, status := range statuses {
+			items = append(items, menuServerItem{
+				Name:    status.Profile.Name,
+				Label:   formatServerMenuLabel(status),
+				Enabled: !status.Disabled,
+			})
+		}
+		return items
+	}
+
+	createdTray, err := newTrayApp(initMode, formatTrayTip(initMode, cfg), serverMenuItems, onModeChange, onToggleServer, cfg.Manager.HasEnabledServer, onExit)
 	if err != nil {
 		onExit()
 		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errInitTray, err))
@@ -175,42 +257,22 @@ func main() {
 	tray = createdTray
 	statusMu.Unlock()
 
-	go func() {
-		_, err := tunnel.FetchServerPAC(cfg)
-		reportStatus(err)
-		if err != nil {
+	refreshPACMode := func() {
+		modeApplyMu.Lock()
+		defer modeApplyMu.Unlock()
+		if ctx.Err() != nil {
 			return
 		}
-
 		statusMu.Lock()
 		mode := currentMode
-		status := connStatus
-		t := tray
 		statusMu.Unlock()
-
-		if mode != modePAC {
-			return
+		if mode == modePAC {
+			_ = applyMode(modePAC)
 		}
+	}
 
-		if !tunnel.HasPAC(cfg) {
-			fallback := modeGlobal
-			if hasSavedMode {
-				fallback = modeDisabled
-			}
-			if applyErr := applyMode(fallback); applyErr == nil {
-				statusMu.Lock()
-				currentMode = fallback
-				status = connStatus
-				statusMu.Unlock()
-				if t != nil {
-					t.updateState(fallback, formatTrayTip(fallback, cfg, status))
-				}
-			}
-			return
-		}
-
-		_ = applyMode(modePAC)
-	}()
+	cfg.Manager.SetOnStateChange(refreshPACMode)
+	cfg.Manager.Start(ctx, nil)
 
 	createdTray.run()
 }
@@ -234,7 +296,15 @@ func acquireSingleInstanceMutex(dir string) (uintptr, bool) {
 	return handle, false
 }
 
-func formatTrayTip(mode proxyMode, cfg tunnel.ClientConfig, status string) string {
+func formatServerMenuLabel(status tunnel.ServerStatus) string {
+	statusText := ui.serverStatusText(status)
+	if status.Profile.Name == "default" {
+		return fmt.Sprintf("%s - %s", status.Profile.ServerAddr, statusText)
+	}
+	return fmt.Sprintf("%s (%s) - %s", status.Profile.Name, status.Profile.ServerAddr, statusText)
+}
+
+func formatTrayTip(mode proxyMode, cfg tunnel.ClientConfig) string {
 	var modeName string
 	switch mode {
 	case modeGlobal:
@@ -244,6 +314,6 @@ func formatTrayTip(mode proxyMode, cfg tunnel.ClientConfig, status string) strin
 	default:
 		modeName = ui.modeDisabled
 	}
-	return fmt.Sprintf(ui.tipFormat, tunnel.Version(), modeName, cfg.LocalAddr, cfg.ServerAddr, status)
+	return fmt.Sprintf(ui.tipFormat, tunnel.Version(), modeName, cfg.LocalAddr)
 }
 

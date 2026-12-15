@@ -10,30 +10,31 @@ import (
 )
 
 type guiState struct {
-	Mode string `json:"mode"`
+	Mode            string   `json:"mode"`
+	DisabledServers []string `json:"disabled_servers,omitempty"`
 }
 
-func resolveInitialMode(statePath string) (proxyMode, bool) {
-	if saved, ok := loadSavedProxyMode(statePath); ok {
-		return saved, true
-	}
-	return modePAC, false
-}
-
-func loadSavedProxyMode(path string) (proxyMode, bool) {
+func loadGUIState(path string) (proxyMode, []string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return modeDisabled, false
+		return modePAC, nil
 	}
 	var st guiState
 	if err := json.Unmarshal(b, &st); err != nil {
-		return modeDisabled, false
+		return modePAC, nil
 	}
-	return parseProxyMode(st.Mode)
+	mode, ok := parseProxyMode(st.Mode)
+	if !ok {
+		mode = modePAC
+	}
+	return mode, st.DisabledServers
 }
 
-func saveProxyMode(path string, mode proxyMode) error {
-	data, err := json.MarshalIndent(guiState{Mode: formatProxyMode(mode)}, "", "  ")
+func saveGUIState(path string, mode proxyMode, disabledServers []string) error {
+	data, err := json.MarshalIndent(guiState{
+		Mode:            formatProxyMode(mode),
+		DisabledServers: disabledServers,
+	}, "", "  ")
 	if err != nil {
 		return err
 	}
