@@ -99,7 +99,11 @@ func main() {
 				return err
 			}
 		}
-		return sysProxy.apply(mode, proxyEndpoint, pacURL)
+		if err := sysProxy.apply(mode, proxyEndpoint, pacURL); err != nil {
+			return err
+		}
+		cfg.Manager.SetForceDefaultProxy(mode == modeGlobal)
+		return nil
 	}
 
 	savedMode, disabledServers := loadGUIState(stateFileName)
@@ -229,6 +233,7 @@ func main() {
 		modeApplyMu.Lock()
 		cancel()
 		_ = sysProxy.apply(modeDisabled, "", "")
+		cfg.Manager.SetForceDefaultProxy(false)
 		modeApplyMu.Unlock()
 		_ = ln.Close()
 	}

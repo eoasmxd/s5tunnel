@@ -213,7 +213,7 @@ resolve_effective_mode() {
 				return
 			fi
 		fi
-		echo "global"
+		echo "subnet"
 		return
 	fi
 	printf '%s\n' "$MODE"
