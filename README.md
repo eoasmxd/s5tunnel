@@ -119,11 +119,8 @@ When your home broadband has a public IP (paired with DDNS if dynamic), **only o
    local_addr = 127.0.0.1
    local_port = 1080
    ```
-3. **Home or Laptop PAC Rules (`pac.ini`)** (you can place `pac.ini` centrally beside `s5ts.ini` on the server so clients fetch it automatically, and/or place a local `pac.ini` beside `s5tc.ini` for local exceptions such as conflicting LAN IPs):
+3. **Home or Laptop PAC Rules (`pac.ini`)** (you can place `pac.ini` centrally beside `s5ts.ini` on the server to publish `[proxy]` rules, and/or place a local `pac.ini` beside `s5tc.ini` for local exceptions or a client-side `[default]` policy):
    ```ini
-   [default]
-   action = direct
-
    [proxy]
    192.168.1.0/24
    home.arpa
@@ -312,7 +309,7 @@ local_port = 1080
 ### PAC Rules ([conf/pac.ini](conf/pac.ini))
 
 `pac.ini` uses a simple sectioned format and can be placed beside `s5ts.ini` on the server (fetched once on startup) and/or beside `s5tc.ini` on the client:
-- `[default]`: Optional `action = direct` (default) or `action = proxy` for unmatched hosts (client overrides server).
+- `[default]`: Optional `action = direct` (default) or `action = proxy` for unmatched hosts (client-only).
 - `[proxy]`: One entry per line (IPv4, IPv4 CIDR, or domain suffix) routed through S5Tunnel.
 - `[direct]`: One entry per line routed directly, taking priority over `[proxy]` on the same side (local rules take priority over server rules).
 - Local client endpoints: `/pac` (merged server + local), `/pac/local` (local only), `/pac/server` (server only).

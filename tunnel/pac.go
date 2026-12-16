@@ -24,7 +24,7 @@ type PACNetwork struct {
 }
 
 type PACRules struct {
-	DefaultAction  string       `json:"default_action,omitempty"`
+	DefaultAction  string       `json:"-"`
 	ProxyNetworks  []PACNetwork `json:"proxy_networks,omitempty"`
 	ProxyDomains   []string     `json:"proxy_domains,omitempty"`
 	DirectNetworks []PACNetwork `json:"direct_networks,omitempty"`
@@ -37,6 +37,10 @@ func (r PACRules) IsEmpty() bool {
 		len(r.ProxyDomains) == 0 &&
 		len(r.DirectNetworks) == 0 &&
 		len(r.DirectDomains) == 0
+}
+
+func (r PACRules) IsDefaultProxy() bool {
+	return strings.EqualFold(strings.TrimSpace(r.DefaultAction), "proxy")
 }
 
 // LoadPACFile 读取并解析指定的 pac.ini 文件，文件不存在时返回空规则。
@@ -232,10 +236,6 @@ func FetchServerPACByProfile(server ServerProfile) (PACRules, error) {
 		if err := json.Unmarshal(body, &rules); err != nil {
 			return PACRules{}, err
 		}
-		rules.DefaultAction = strings.ToLower(strings.TrimSpace(rules.DefaultAction))
-		if rules.DefaultAction != "" && rules.DefaultAction != "direct" && rules.DefaultAction != "proxy" {
-			return PACRules{}, fmt.Errorf("invalid server default action: %q", rules.DefaultAction)
-		}
 	}
 	return rules, nil
 }
@@ -265,11 +265,10 @@ func collectServerPACGroups(cfg ClientConfig) []ServerPACGroup {
 }
 
 type pacScriptGroup struct {
-	DefaultProxy bool           `json:"defaultProxy,omitempty"`
-	DirectNets   [][2]string    `json:"directNets"`
-	DirectDoms   map[string]int `json:"directDoms"`
-	ProxyNets    [][2]string    `json:"proxyNets"`
-	ProxyDoms    map[string]int `json:"proxyDoms"`
+	DirectNets [][2]string    `json:"directNets"`
+	DirectDoms map[string]int `json:"directDoms"`
+	ProxyNets  [][2]string    `json:"proxyNets"`
+	ProxyDoms  map[string]int `json:"proxyDoms"`
 }
 
 func renderMultiPACScript(local PACRules, groups []ServerPACGroup, proxyAddr string) (string, error) {
@@ -278,9 +277,9 @@ func renderMultiPACScript(local PACRules, groups []ServerPACGroup, proxyAddr str
 		return "", err
 	}
 
-	localDefault := strings.ToLower(strings.TrimSpace(local.DefaultAction))
-	if localDefault != "proxy" && localDefault != "direct" {
-		localDefault = ""
+	localDefault := "direct"
+	if local.IsDefaultProxy() {
+		localDefault = "proxy"
 	}
 	localDefaultJSON, err := json.Marshal(localDefault)
 	if err != nil {
@@ -307,18 +306,15 @@ func renderMultiPACScript(local PACRules, groups []ServerPACGroup, proxyAddr str
 	scriptGroups := make([]pacScriptGroup, 0, len(groups))
 	for _, group := range groups {
 		rules := group.Rules
-		defaultProxy := rules.DefaultAction == "proxy"
-		if !defaultProxy &&
-			len(rules.DirectNetworks) == 0 && len(rules.DirectDomains) == 0 &&
+		if len(rules.DirectNetworks) == 0 && len(rules.DirectDomains) == 0 &&
 			len(rules.ProxyNetworks) == 0 && len(rules.ProxyDomains) == 0 {
 			continue
 		}
 		scriptGroups = append(scriptGroups, pacScriptGroup{
-			DefaultProxy: defaultProxy,
-			DirectNets:   toNetworkPairs(rules.DirectNetworks),
-			DirectDoms:   toDomainMap(rules.DirectDomains),
-			ProxyNets:    toNetworkPairs(rules.ProxyNetworks),
-			ProxyDoms:    toDomainMap(rules.ProxyDomains),
+			DirectNets: toNetworkPairs(rules.DirectNetworks),
+			DirectDoms: toDomainMap(rules.DirectDomains),
+			ProxyNets:  toNetworkPairs(rules.ProxyNetworks),
+			ProxyDoms:  toDomainMap(rules.ProxyDomains),
 		})
 	}
 	serverGroupsJSON, err := json.Marshal(scriptGroups)
@@ -423,7 +419,6 @@ function FindProxyForURL(url, host) {
     if (matchNetworks(host, localProxyNetworks) || matchDomainMap(host, localProxyDomains)) {
         return proxy;
     }
-    var serverDefaultProxy = false;
     for (var i = 0; i < serverRuleGroups.length; i++) {
         var group = serverRuleGroups[i];
         if (matchNetworks(host, group.directNets) || matchDomainMap(host, group.directDoms)) {
@@ -432,17 +427,8 @@ function FindProxyForURL(url, host) {
         if (matchNetworks(host, group.proxyNets) || matchDomainMap(host, group.proxyDoms)) {
             return proxy;
         }
-        if (group.defaultProxy) {
-            serverDefaultProxy = true;
-        }
     }
-    if (localDefaultAction === 'proxy') {
-        return proxy;
-    }
-    if (localDefaultAction === 'direct') {
-        return direct;
-    }
-    return serverDefaultProxy ? proxy : direct;
+    return localDefaultAction === 'proxy' ? proxy : direct;
 }
 `
 

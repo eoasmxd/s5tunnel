@@ -122,11 +122,8 @@ docker run -d \
    local_addr = 127.0.0.1
    local_port = 1080
    ```
-3. **集中或本地 PAC 规则（`pac.ini`）**（可直接把 `pac.ini` 放在服务端 `s5ts.ini` 同目录统一维护下发，也可在随身电脑 `s5tc.ini` 同目录放一份本地 `pac.ini` 用于补充本地冲突排除）：
+3. **集中或本地 PAC 规则（`pac.ini`）**（可直接把 `pac.ini` 放在服务端 `s5ts.ini` 同目录统一维护下发 `[proxy]` 规则，也可在随身电脑 `s5tc.ini` 同目录放一份本地 `pac.ini` 用于补充排除规则或本地 `[default]` 策略）：
    ```ini
-   [default]
-   action = direct
-
    [proxy]
    192.168.1.0/24
    home.arpa
@@ -315,7 +312,7 @@ local_port = 1080
 ### PAC 分流规则 ([conf/pac.ini](conf/pac.ini))
 
 `pac.ini` 采用简洁的多行分段格式，可放置在服务端 `s5ts.ini` 同目录（客户端启动时拉取一次）和/或客户端 `s5tc.ini` 同目录：
-- `[default]`：可选 `action = direct`（默认）或 `action = proxy`（未命中时的默认策略，客户端设置优先于服务端）。
+- `[default]`：可选 `action = direct`（默认）或 `action = proxy`（未命中时的默认策略，仅客户端本地生效）。
 - `[proxy]`：走 S5Tunnel 隧道的列表，每行一条（自动识别单 IP、IPv4 CIDR 网段与域名）。
 - `[direct]`：直连例外列表，每行一条，同侧内优先级高于 `[proxy]`（本地规则整体优先于服务端规则）。
 - 客户端本地提供 3 个端点：`/pac`（本地与服务端融合）、`/pac/local`（纯本地）、`/pac/server`（纯服务端）。

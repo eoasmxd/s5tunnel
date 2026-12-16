@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,7 +52,6 @@ type ServerNode struct {
 }
 
 type compiledPAC struct {
-	defaultAction  string
 	directPrefixes []netip.Prefix
 	proxyPrefixes  []netip.Prefix
 	directDomains  map[string]struct{}
@@ -59,23 +59,25 @@ type compiledPAC struct {
 }
 
 type localPACCache struct {
-	mu        sync.Mutex
-	useStatic bool
-	exists    bool
-	modTime   time.Time
-	size      int64
-	rules     PACRules
-	compiled  compiledPAC
+	mu           sync.Mutex
+	useStatic    bool
+	exists       bool
+	modTime      time.Time
+	size         int64
+	defaultProxy bool
+	rules        PACRules
+	compiled     compiledPAC
 }
 
 // ServerManager 管理多个服务端节点的并发 PAC 探活、迟钝判死与确定性路由裁决。
 // ServerManager manages concurrent PAC probing, failure-threshold eviction, and deterministic routing across servers.
 type ServerManager struct {
-	nodes         []*ServerNode
-	localPACFile  string
-	localCache    localPACCache
-	failThreshold int
-	probeInterval time.Duration
+	nodes             []*ServerNode
+	localPACFile      string
+	localCache        localPACCache
+	forceDefaultProxy atomic.Bool
+	failThreshold     int
+	probeInterval     time.Duration
 
 	mu            sync.RWMutex
 	callbackMu    sync.RWMutex
@@ -118,6 +120,11 @@ func (m *ServerManager) SetOnStateChange(fn func()) {
 	m.callbackMu.Unlock()
 }
 
+// SetForceDefaultProxy 控制内存态默认走代理覆盖开关。
+func (m *ServerManager) SetForceDefaultProxy(enabled bool) {
+	m.forceDefaultProxy.Store(enabled)
+}
+
 // SetLocalPACRules 设置内存态本地 PAC 规则，设置后优先于磁盘文件使用。
 // SetLocalPACRules sets in-memory local PAC rules that take precedence over the disk file.
 func (m *ServerManager) SetLocalPACRules(rules PACRules) {
@@ -125,6 +132,7 @@ func (m *ServerManager) SetLocalPACRules(rules PACRules) {
 	m.localCache.mu.Lock()
 	m.localCache.useStatic = true
 	m.localCache.exists = true
+	m.localCache.defaultProxy = rules.IsDefaultProxy()
 	m.localCache.rules = rules
 	m.localCache.compiled = compiled
 	m.localCache.mu.Unlock()
@@ -448,7 +456,7 @@ func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *
 	}
 	isIPv4 := err == nil && addr.Is4()
 
-	local := m.loadCompiledLocalPAC()
+	local, localDefaultProxy := m.loadCompiledLocalPAC()
 	if local.matchesDirect(host, addr, isIPv4) {
 		if allowDirect {
 			return RouteDirect, nil
@@ -462,7 +470,6 @@ func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *
 	var (
 		bestNode            *ServerNode
 		bestSpecificity     int
-		defaultProxyNode    *ServerNode
 		nonExcludedFallback *ServerNode
 		anyAliveFallback    *ServerNode
 	)
@@ -479,9 +486,6 @@ func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *
 		if nonExcludedFallback == nil {
 			nonExcludedFallback = node
 		}
-		if defaultProxyNode == nil && node.compiled.defaultAction == "proxy" {
-			defaultProxyNode = node
-		}
 		matched, specificity := node.compiled.matchesProxy(host, addr, isIPv4)
 		if !matched {
 			continue
@@ -495,10 +499,7 @@ func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *
 		return RouteProxy, bestNode
 	}
 
-	if !allowDirect || local.hasProxyMatch(host, addr, isIPv4) || local.defaultAction == "proxy" {
-		if defaultProxyNode != nil {
-			return RouteProxy, defaultProxyNode
-		}
+	if !allowDirect || local.hasProxyMatch(host, addr, isIPv4) || localDefaultProxy || m.forceDefaultProxy.Load() {
 		if nonExcludedFallback != nil {
 			return RouteProxy, nonExcludedFallback
 		}
@@ -506,12 +507,6 @@ func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *
 			return RouteProxy, anyAliveFallback
 		}
 		return RouteReject, nil
-	}
-	if local.defaultAction == "direct" {
-		return RouteDirect, nil
-	}
-	if defaultProxyNode != nil {
-		return RouteProxy, defaultProxyNode
 	}
 	return RouteDirect, nil
 }
@@ -573,18 +568,19 @@ func (m *ServerManager) notifyStateChange() {
 	}
 }
 
-func (m *ServerManager) loadCompiledLocalPAC() compiledPAC {
+func (m *ServerManager) loadCompiledLocalPAC() (compiledPAC, bool) {
 	m.localCache.mu.Lock()
 	if m.localCache.useStatic {
 		compiled := m.localCache.compiled
+		defaultProxy := m.localCache.defaultProxy
 		m.localCache.mu.Unlock()
-		return compiled
+		return compiled, defaultProxy
 	}
 	m.localCache.mu.Unlock()
 
 	path := strings.TrimSpace(m.localPACFile)
 	if path == "" {
-		return compiledPAC{}
+		return compiledPAC{}, false
 	}
 
 	info, statErr := os.Stat(path)
@@ -592,42 +588,44 @@ func (m *ServerManager) loadCompiledLocalPAC() compiledPAC {
 	m.localCache.mu.Lock()
 	defer m.localCache.mu.Unlock()
 	if m.localCache.useStatic {
-		return m.localCache.compiled
+		return m.localCache.compiled, m.localCache.defaultProxy
 	}
 
 	if statErr != nil || info.IsDir() {
 		m.localCache.exists = false
 		m.localCache.modTime = time.Time{}
 		m.localCache.size = 0
+		m.localCache.defaultProxy = false
 		m.localCache.rules = PACRules{}
 		m.localCache.compiled = compiledPAC{}
-		return compiledPAC{}
+		return compiledPAC{}, false
 	}
 
 	if m.localCache.exists &&
 		m.localCache.size == info.Size() &&
 		m.localCache.modTime.Equal(info.ModTime()) {
-		return m.localCache.compiled
+		return m.localCache.compiled, m.localCache.defaultProxy
 	}
 
 	rules, err := LoadPACFile(path)
 	if err != nil {
 		log.Printf("load local pac file failed %s: %v", path, err)
-		return m.localCache.compiled
+		return m.localCache.compiled, m.localCache.defaultProxy
 	}
 
 	compiled := compilePACRules(rules)
+	defaultProxy := rules.IsDefaultProxy()
 	m.localCache.exists = true
 	m.localCache.modTime = info.ModTime()
 	m.localCache.size = info.Size()
+	m.localCache.defaultProxy = defaultProxy
 	m.localCache.rules = rules
 	m.localCache.compiled = compiled
-	return compiled
+	return compiled, defaultProxy
 }
 
 func compilePACRules(rules PACRules) compiledPAC {
 	return compiledPAC{
-		defaultAction:  rules.DefaultAction,
 		directPrefixes: compilePACNetworks(rules.DirectNetworks),
 		proxyPrefixes:  compilePACNetworks(rules.ProxyNetworks),
 		directDomains:  compilePACDomains(rules.DirectDomains),

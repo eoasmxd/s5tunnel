@@ -146,7 +146,7 @@ The `gateway/` directory in the Linux release archive (`gateway/linux/` in the r
 - `gateway.conf`: Gateway parameters (`MODE`, `LAN_IF`, `EXTRA_PROXY`, `FW_BACKEND`, `MASQUERADE`, `SELF_PROXY`, etc.)
 - `s5t-gw.sh`: All-in-one start/stop/status script for standard Linux (backs up and restores runtime `sysctl` settings on `stop`)
 - `s5t-gw-openwrt.sh`: CLI-only start/stop/status script for OpenWrt without LuCI or OpenWrt 22.03+ (`fw4/nftables`)
-- `s5t-pac.sh`: Extracts `default_action` and IPv4/CIDR entries from a local `pac.ini`
+- `s5t-pac.sh`: Extracts `[default] action` and IPv4/CIDR entries from a local `pac.ini`
 - `s5t-fw.sh`: Firewall abstraction automatically selecting `nft` or `iptables + ipset`
 
 ### Branch-to-HQ Configuration (`subnet` mode)

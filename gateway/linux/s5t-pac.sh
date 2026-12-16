@@ -79,9 +79,8 @@ rm -f "$ACTION_TEMP_FILE"
 FINAL_MODE="$MODE"
 if [ "$FINAL_MODE" = "auto" ]; then
 	case "$PAC_ACTION" in
-		proxy)  FINAL_MODE="global" ;;
-		direct) FINAL_MODE="subnet" ;;
-		*)      FINAL_MODE="global" ;;
+		proxy) FINAL_MODE="global" ;;
+		*)     FINAL_MODE="subnet" ;;
 	esac
 fi
 
