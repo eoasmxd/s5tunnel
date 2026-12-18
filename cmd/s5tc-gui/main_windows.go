@@ -312,6 +312,7 @@ func main() {
 				Name:    status.Profile.Name,
 				Label:   formatServerMenuLabel(status),
 				Enabled: !status.Disabled,
+				Online:  !status.Disabled && status.Alive,
 			})
 		}
 		return items
