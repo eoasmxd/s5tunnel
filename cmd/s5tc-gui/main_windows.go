@@ -62,6 +62,10 @@ func main() {
 	if cfg.LocalAddr == "" {
 		cfg.LocalAddr = "127.0.0.1:1080"
 	}
+	if err := tunnel.ValidateClientListenAddrs(cfg); err != nil {
+		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errLoadConfig, configFileName, err))
+		return
+	}
 
 	var (
 		statusMu     sync.Mutex
@@ -106,8 +110,33 @@ func main() {
 		return nil
 	}
 
-	savedMode, disabledServers := loadGUIState(stateFileName)
+	savedMode, disabledServers, savedDisabledForwards := loadGUIState(stateFileName)
 	cfg.Manager.SetDisabledServers(disabledServers)
+
+	disabledForwardSet := make(map[string]struct{}, len(savedDisabledForwards))
+	for _, name := range savedDisabledForwards {
+		disabledForwardSet[name] = struct{}{}
+	}
+	snapshotDisabledForwards := func() []string {
+		var names []string
+		for _, rule := range cfg.Forwards {
+			if _, disabled := disabledForwardSet[rule.Name]; disabled {
+				names = append(names, rule.Name)
+			}
+		}
+		return names
+	}
+
+	forwardMgr := tunnel.NewForwardManager(cfg)
+	if forwardMgr.HasRules() {
+		if startErrs := forwardMgr.StartAll(savedDisabledForwards); len(startErrs) > 0 {
+			lines := make([]string, 0, len(startErrs))
+			for _, startErr := range startErrs {
+				lines = append(lines, fmt.Sprintf("[%s] (%s): %v", startErr.Rule.Name, startErr.Rule.LocalAddr, startErr.Err))
+			}
+			showErrorBox(ui.errTitle, fmt.Sprintf(ui.errStartForwards, strings.Join(lines, "\n")))
+		}
+	}
 
 	effectiveMode := savedMode
 	if !cfg.Manager.HasEnabledServer() {
@@ -156,9 +185,10 @@ func main() {
 		t := tray
 		statusMu.Unlock()
 		disabled := cfg.Manager.DisabledServerNames()
+		disabledForwards := snapshotDisabledForwards()
 		modeApplyMu.Unlock()
 
-		_ = saveGUIState(stateFileName, next, disabled)
+		_ = saveGUIState(stateFileName, next, disabled, disabledForwards)
 		if t != nil {
 			t.updateState(next, formatTrayTip(next, cfg))
 		}
@@ -216,9 +246,10 @@ func main() {
 		saveMode := intendedMode
 		statusMu.Unlock()
 		disabled := cfg.Manager.DisabledServerNames()
+		disabledForwards := snapshotDisabledForwards()
 		modeApplyMu.Unlock()
 
-		_ = saveGUIState(stateFileName, saveMode, disabled)
+		_ = saveGUIState(stateFileName, saveMode, disabled, disabledForwards)
 		if applyErr != nil {
 			showErrorBox(ui.errTitle, fmt.Sprintf(ui.errSwitchProxy, applyErr))
 			return finalMode
@@ -229,9 +260,44 @@ func main() {
 		return finalMode
 	}
 
+	onToggleForward := func(name string) {
+		modeApplyMu.Lock()
+		if ctx.Err() != nil {
+			modeApplyMu.Unlock()
+			return
+		}
+		running, err := forwardMgr.Toggle(name)
+		if err != nil {
+			var localAddr string
+			for _, rule := range cfg.Forwards {
+				if rule.Name == name {
+					localAddr = rule.LocalAddr
+					break
+				}
+			}
+			modeApplyMu.Unlock()
+			showErrorBox(ui.errTitle, fmt.Sprintf(ui.errStartForward, name, localAddr, err))
+			return
+		}
+		if running {
+			delete(disabledForwardSet, name)
+		} else {
+			disabledForwardSet[name] = struct{}{}
+		}
+		statusMu.Lock()
+		saveMode := intendedMode
+		statusMu.Unlock()
+		disabled := cfg.Manager.DisabledServerNames()
+		disabledForwards := snapshotDisabledForwards()
+		modeApplyMu.Unlock()
+
+		_ = saveGUIState(stateFileName, saveMode, disabled, disabledForwards)
+	}
+
 	onExit := func() {
 		modeApplyMu.Lock()
 		cancel()
+		forwardMgr.StopAll()
 		_ = sysProxy.apply(modeDisabled, "", "")
 		cfg.Manager.SetForceDefaultProxy(false)
 		modeApplyMu.Unlock()
@@ -251,7 +317,20 @@ func main() {
 		return items
 	}
 
-	createdTray, err := newTrayApp(initMode, formatTrayTip(initMode, cfg), serverMenuItems, onModeChange, onToggleServer, cfg.Manager.HasEnabledServer, onExit)
+	forwardMenuItems := func() []menuForwardItem {
+		statuses := forwardMgr.Statuses()
+		items := make([]menuForwardItem, 0, len(statuses))
+		for _, status := range statuses {
+			items = append(items, menuForwardItem{
+				Name:    status.Rule.Name,
+				Label:   formatForwardMenuLabel(status.Rule),
+				Enabled: status.Running,
+			})
+		}
+		return items
+	}
+
+	createdTray, err := newTrayApp(initMode, formatTrayTip(initMode, cfg), serverMenuItems, forwardMenuItems, onModeChange, onToggleServer, onToggleForward, cfg.Manager.HasEnabledServer, onExit)
 	if err != nil {
 		onExit()
 		showErrorBox(ui.errTitle, fmt.Sprintf(ui.errInitTray, err))
@@ -307,6 +386,13 @@ func formatServerMenuLabel(status tunnel.ServerStatus) string {
 		return fmt.Sprintf("%s - %s", status.Profile.ServerAddr, statusText)
 	}
 	return fmt.Sprintf("%s (%s) - %s", status.Profile.Name, status.Profile.ServerAddr, statusText)
+}
+
+func formatForwardMenuLabel(rule tunnel.ForwardRule) string {
+	if rule.ServerName != "" {
+		return fmt.Sprintf("%s (%s -> %s) [%s]", rule.Name, rule.LocalAddr, rule.RemoteAddr, rule.ServerName)
+	}
+	return fmt.Sprintf("%s (%s -> %s)", rule.Name, rule.LocalAddr, rule.RemoteAddr)
 }
 
 func formatTrayTip(mode proxyMode, cfg tunnel.ClientConfig) string {

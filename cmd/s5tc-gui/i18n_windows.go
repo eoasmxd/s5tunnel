@@ -18,15 +18,18 @@ type uiText struct {
 	errLoadConfig  string
 	errListen      string
 	errSetSysProxy string
-	errSwitchProxy string
-	errInitTray    string
-	modeGlobal     string
-	modePAC        string
-	modeDisabled   string
-	menuGlobal     string
-	menuPAC        string
-	menuDisabled   string
-	menuQuit       string
+	errSwitchProxy   string
+	errInitTray      string
+	errStartForward  string
+	errStartForwards string
+	modeGlobal       string
+	modePAC          string
+	modeDisabled     string
+	menuGlobal       string
+	menuPAC          string
+	menuDisabled     string
+	menuForwards     string
+	menuQuit         string
 	tipFormat      string
 
 	serverDisabled   string
@@ -49,12 +52,15 @@ var zhUIText = uiText{
 	errSetSysProxy:   "设置系统代理失败: %v",
 	errSwitchProxy:   "切换系统代理失败: %v",
 	errInitTray:      "初始化系统托盘失败: %v",
+	errStartForward:  "启动端口转发 [%s] (%s) 失败: %v",
+	errStartForwards: "以下端口转发启动失败:\n%s",
 	modeGlobal:       "全局",
 	modePAC:          "PAC",
 	modeDisabled:     "已禁用",
 	menuGlobal:       "全局模式",
 	menuPAC:          "PAC 模式",
 	menuDisabled:     "禁用",
+	menuForwards:     "端口转发 (%d/%d)",
 	menuQuit:         "退出",
 	tipFormat:        "S5Tunnel %s (%s)\n本地: %s",
 	serverDisabled:   "已停用",
@@ -77,12 +83,15 @@ var enUIText = uiText{
 	errSetSysProxy:   "Failed to set system proxy: %v",
 	errSwitchProxy:   "Failed to switch system proxy: %v",
 	errInitTray:      "Failed to initialize system tray: %v",
+	errStartForward:  "Failed to start port forward [%s] (%s): %v",
+	errStartForwards: "Failed to start port forwards:\n%s",
 	modeGlobal:       "Global",
 	modePAC:          "PAC",
 	modeDisabled:     "Disabled",
 	menuGlobal:       "Global Mode",
 	menuPAC:          "PAC Mode",
 	menuDisabled:     "Disabled",
+	menuForwards:     "Port Forwards (%d/%d)",
 	menuQuit:         "Quit",
 	tipFormat:        "S5Tunnel %s (%s)\nLocal: %s",
 	serverDisabled:   "Disabled",

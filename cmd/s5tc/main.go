@@ -29,6 +29,14 @@ func main() {
 
 	cfg.Manager.Start(context.Background(), nil)
 
+	forwardMgr := tunnel.NewForwardManager(cfg)
+	if forwardMgr.HasRules() {
+		if startErrs := forwardMgr.StartAll(nil); len(startErrs) > 0 {
+			first := startErrs[0]
+			log.Fatalf("forward [%s] listen failed %s: %v", first.Rule.Name, first.Rule.LocalAddr, first.Err)
+		}
+	}
+
 	var wg sync.WaitGroup
 	if cfg.LocalAddr != "" {
 		wg.Add(1)
@@ -48,6 +56,9 @@ func main() {
 				handleRedir(c, cfg)
 			})
 		}()
+	}
+	if cfg.LocalAddr == "" && cfg.RedirAddr == "" && forwardMgr.HasRules() {
+		select {}
 	}
 	wg.Wait()
 }

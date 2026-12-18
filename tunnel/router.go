@@ -439,6 +439,69 @@ func (m *ServerManager) RecordFailure(node *ServerNode, err error) {
 	}
 }
 
+// ResolveForward 为静态端口转发选择唯一在线服务端节点；指定 serverName 时严格匹配该节点，省略时按在线服务端规则与优先级选路。
+// ResolveForward selects a single online server node for static port forwarding; when serverName is set it matches strictly, otherwise it routes by online server rules and priority.
+func (m *ServerManager) ResolveForward(target string, serverName string) *ServerNode {
+	if serverName != "" {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		for _, node := range m.nodes {
+			if node.Profile.Name == serverName {
+				if node.disabled || !node.alive {
+					return nil
+				}
+				return node
+			}
+		}
+		return nil
+	}
+
+	host := extractTargetHost(target)
+	addr, err := netip.ParseAddr(host)
+	if err == nil {
+		addr = addr.Unmap()
+	}
+	isIPv4 := err == nil && addr.Is4()
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	bestNode, nonExcludedFallback, anyAliveFallback := m.matchOnlineServerLocked(host, addr, isIPv4)
+	if bestNode != nil {
+		return bestNode
+	}
+	if nonExcludedFallback != nil {
+		return nonExcludedFallback
+	}
+	return anyAliveFallback
+}
+
+func (m *ServerManager) matchOnlineServerLocked(host string, addr netip.Addr, isIPv4 bool) (bestNode, nonExcludedFallback, anyAliveFallback *ServerNode) {
+	var bestSpecificity int
+	for _, node := range m.nodes {
+		if node.disabled || !node.alive {
+			continue
+		}
+		if anyAliveFallback == nil {
+			anyAliveFallback = node
+		}
+		if node.compiled.matchesDirect(host, addr, isIPv4) {
+			continue
+		}
+		if nonExcludedFallback == nil {
+			nonExcludedFallback = node
+		}
+		matched, specificity := node.compiled.matchesProxy(host, addr, isIPv4)
+		if !matched {
+			continue
+		}
+		if bestNode == nil || specificity > bestSpecificity {
+			bestNode = node
+			bestSpecificity = specificity
+		}
+	}
+	return bestNode, nonExcludedFallback, anyAliveFallback
+}
+
 // Resolve 根据本地规则、在线服务端 PAC 精确度及优先级确定目标的唯一去向。
 // Resolve determines the single target route based on local rules, online server PAC specificity, and priority.
 func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *ServerNode) {
@@ -467,34 +530,7 @@ func (m *ServerManager) Resolve(target string, allowDirect bool) (RouteAction, *
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	var (
-		bestNode            *ServerNode
-		bestSpecificity     int
-		nonExcludedFallback *ServerNode
-		anyAliveFallback    *ServerNode
-	)
-	for _, node := range m.nodes {
-		if node.disabled || !node.alive {
-			continue
-		}
-		if anyAliveFallback == nil {
-			anyAliveFallback = node
-		}
-		if node.compiled.matchesDirect(host, addr, isIPv4) {
-			continue
-		}
-		if nonExcludedFallback == nil {
-			nonExcludedFallback = node
-		}
-		matched, specificity := node.compiled.matchesProxy(host, addr, isIPv4)
-		if !matched {
-			continue
-		}
-		if bestNode == nil || specificity > bestSpecificity {
-			bestNode = node
-			bestSpecificity = specificity
-		}
-	}
+	bestNode, nonExcludedFallback, anyAliveFallback := m.matchOnlineServerLocked(host, addr, isIPv4)
 	if bestNode != nil {
 		return RouteProxy, bestNode
 	}

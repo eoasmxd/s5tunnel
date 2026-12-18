@@ -22,6 +22,7 @@ S5Tunnel 是基于 Go 标准库实现（零第三方依赖）的轻量级加密�
 - **零内网端口暴露**：公网仅开放唯一加密隧道入口，不暴露内网 IP 与业务端口，即可安全访问内网各类服务。
 - **标准 TLS 与访问控制**：全链路采用标准 TLS 加密与 Token 动态认证，拒绝未授权访问与非法探测。
 - **单端口混合代理与 PAC 分流**：同一本地端口同时提供 SOCKS5、HTTP/HTTPS 代理及 PAC 自动分流服务，支持按内网网段与域名精准路由。
+- **静态本地端口转发**：支持配置 `[forward.<名称>]` 将远端内网或远端宿主机回环服务端口直接映射为本机固定端口，兼容未支持代理的原生 TCP 客户端。
 - **透明旁路网关与 OpenWrt 插件**：提供 Linux（`nftables` / `iptables`）旁路网关脚本与 OpenWrt LuCI 图形化插件，支持按总部私网网段精准分流，零终端改造实现分支机构安全入网。
 - **轻量跨平台与 Windows 托盘**：纯 Go 标准库零第三方依赖，支持 Linux / Windows / macOS 与 Docker 部署，另提供单文件 Windows 托盘程序 `S5Tunnel GUI`。
 
@@ -307,6 +308,14 @@ local_port = 1080
 # Linux 透明代理（配合 iptables/nftables REDIRECT，仅 Linux 有效）
 # redir_addr = 0.0.0.0
 # redir_port = 1081
+
+# 静态本地端口转发（可选，支持配置多条；未指定 server 时按在线节点规则与优先级自动选路）
+# [forward.mysql]
+# local_addr = 127.0.0.1
+# local_port = 13306
+# remote_addr = 192.168.1.100
+# remote_port = 3306
+# server = default
 ```
 
 ### PAC 分流规则 ([conf/pac.ini](conf/pac.ini))

@@ -5,6 +5,7 @@ package main
 import (
 	_ "embed"
 	"encoding/binary"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ const (
 	mfString    = 0x00000000
 	mfGrayed    = 0x00000001
 	mfChecked   = 0x00000008
+	mfPopup     = 0x00000010
 	mfSeparator = 0x00000800
 
 	tpmLeftAlign   = 0x0000
@@ -47,11 +49,12 @@ const (
 	smCySmIcon     = 50
 	idiApplication = 32512
 
-	menuIDGlobal     = 1001
-	menuIDPAC        = 1002
-	menuIDDisabled   = 1003
-	menuIDQuit       = 1004
-	menuIDServerBase = 2000
+	menuIDGlobal      = 1001
+	menuIDPAC         = 1002
+	menuIDDisabled    = 1003
+	menuIDQuit        = 1004
+	menuIDServerBase  = 2000
+	menuIDForwardBase = 3000
 )
 
 var (
@@ -138,6 +141,12 @@ type menuServerItem struct {
 	Enabled bool
 }
 
+type menuForwardItem struct {
+	Name    string
+	Label   string
+	Enabled bool
+}
+
 type trayApp struct {
 	mu                sync.Mutex
 	hwnd              uintptr
@@ -147,21 +156,36 @@ type trayApp struct {
 	mode              proxyMode
 	tip               string
 	serverMenuItems   func() []menuServerItem
+	forwardMenuItems  func() []menuForwardItem
 	onModeChange      func(proxyMode) proxyMode
 	onToggleServer    func(string) proxyMode
+	onToggleForward   func(string)
 	hasEnabledServers func() bool
 	menuServerNames   []string
+	menuForwardNames  []string
 	onExit            func()
 	cleanedUp         bool
 }
 
-func newTrayApp(initialMode proxyMode, tip string, serverMenuItems func() []menuServerItem, onModeChange func(proxyMode) proxyMode, onToggleServer func(string) proxyMode, hasEnabledServers func() bool, onExit func()) (*trayApp, error) {
+func newTrayApp(
+	initialMode proxyMode,
+	tip string,
+	serverMenuItems func() []menuServerItem,
+	forwardMenuItems func() []menuForwardItem,
+	onModeChange func(proxyMode) proxyMode,
+	onToggleServer func(string) proxyMode,
+	onToggleForward func(string),
+	hasEnabledServers func() bool,
+	onExit func(),
+) (*trayApp, error) {
 	t := &trayApp{
 		mode:              initialMode,
 		tip:               tip,
 		serverMenuItems:   serverMenuItems,
+		forwardMenuItems:  forwardMenuItems,
 		onModeChange:      onModeChange,
 		onToggleServer:    onToggleServer,
+		onToggleForward:   onToggleForward,
 		hasEnabledServers: hasEnabledServers,
 		onExit:            onExit,
 	}
@@ -263,9 +287,23 @@ func (t *trayApp) showContextMenu() {
 		}
 	}
 
+	var forwardItems []menuForwardItem
+	if t.forwardMenuItems != nil {
+		forwardItems = t.forwardMenuItems()
+	}
+	forwardNames := make([]string, len(forwardItems))
+	runningForwards := 0
+	for i, item := range forwardItems {
+		forwardNames[i] = item.Name
+		if item.Enabled {
+			runningForwards++
+		}
+	}
+
 	t.mu.Lock()
 	mode := t.mode
 	t.menuServerNames = names
+	t.menuForwardNames = forwardNames
 	t.mu.Unlock()
 
 	hMenu, _, _ := procCreatePopupMenu.Call()
@@ -285,6 +323,18 @@ func (t *trayApp) showContextMenu() {
 		procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 		for i, item := range items {
 			appendMenuItem(hMenu, mfString|checkedFlag(item.Enabled), uint32(menuIDServerBase+i), strings.ReplaceAll(item.Label, "&", "&&"))
+		}
+	}
+	if len(forwardItems) > 0 {
+		procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+		hSubMenu, _, _ := procCreatePopupMenu.Call()
+		if hSubMenu != 0 {
+			for i, item := range forwardItems {
+				appendMenuItem(hSubMenu, mfString|checkedFlag(item.Enabled), uint32(menuIDForwardBase+i), strings.ReplaceAll(item.Label, "&", "&&"))
+			}
+			if !appendSubMenu(hMenu, hSubMenu, fmt.Sprintf(ui.menuForwards, runningForwards, len(forwardItems))) {
+				procDestroyMenu.Call(hSubMenu)
+			}
 		}
 	}
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
@@ -401,7 +451,18 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				t.cleanup()
 				procDestroyWindow.Call(hwnd)
 			default:
-				if cmdID >= menuIDServerBase && t.onToggleServer != nil {
+				if cmdID >= menuIDForwardBase && t.onToggleForward != nil {
+					idx := int(cmdID - menuIDForwardBase)
+					t.mu.Lock()
+					var forwardName string
+					if idx >= 0 && idx < len(t.menuForwardNames) {
+						forwardName = t.menuForwardNames[idx]
+					}
+					t.mu.Unlock()
+					if forwardName != "" {
+						t.onToggleForward(forwardName)
+					}
+				} else if cmdID >= menuIDServerBase && cmdID < menuIDForwardBase && t.onToggleServer != nil {
 					idx := int(cmdID - menuIDServerBase)
 					t.mu.Lock()
 					var serverName string
@@ -518,6 +579,16 @@ func appendMenuItem(hMenu uintptr, flags uint32, id uint32, label string) {
 	}
 	procAppendMenuW.Call(hMenu, uintptr(flags), uintptr(id), uintptr(unsafe.Pointer(ptr)))
 	runtime.KeepAlive(ptr)
+}
+
+func appendSubMenu(hMenu uintptr, subMenu uintptr, label string) bool {
+	ptr, err := syscall.UTF16PtrFromString(label)
+	if err != nil {
+		return false
+	}
+	ret, _, _ := procAppendMenuW.Call(hMenu, uintptr(mfString|mfPopup), subMenu, uintptr(unsafe.Pointer(ptr)))
+	runtime.KeepAlive(ptr)
+	return ret != 0
 }
 
 func checkedFlag(checked bool) uint32 {
