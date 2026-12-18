@@ -139,6 +139,7 @@ type menuServerItem struct {
 	Name    string
 	Label   string
 	Enabled bool
+	Online  bool
 }
 
 type menuForwardItem struct {
@@ -279,11 +280,15 @@ func (t *trayApp) showContextMenu() {
 		items = t.serverMenuItems()
 	}
 	anyEnabled := false
+	onlineServers := 0
 	names := make([]string, len(items))
 	for i, item := range items {
 		names[i] = item.Name
 		if item.Enabled {
 			anyEnabled = true
+		}
+		if item.Online {
+			onlineServers++
 		}
 	}
 
@@ -319,14 +324,21 @@ func (t *trayApp) showContextMenu() {
 	appendMenuItem(hMenu, mfString|modeGrayFlag|checkedFlag(mode == modeGlobal), menuIDGlobal, ui.menuGlobal)
 	appendMenuItem(hMenu, mfString|modeGrayFlag|checkedFlag(mode == modePAC), menuIDPAC, ui.menuPAC)
 	appendMenuItem(hMenu, mfString|checkedFlag(mode == modeDisabled), menuIDDisabled, ui.menuDisabled)
-	if len(items) > 0 {
+	if len(items) > 0 || len(forwardItems) > 0 {
 		procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-		for i, item := range items {
-			appendMenuItem(hMenu, mfString|checkedFlag(item.Enabled), uint32(menuIDServerBase+i), strings.ReplaceAll(item.Label, "&", "&&"))
+	}
+	if len(items) > 0 {
+		hSubMenu, _, _ := procCreatePopupMenu.Call()
+		if hSubMenu != 0 {
+			for i, item := range items {
+				appendMenuItem(hSubMenu, mfString|checkedFlag(item.Enabled), uint32(menuIDServerBase+i), strings.ReplaceAll(item.Label, "&", "&&"))
+			}
+			if !appendSubMenu(hMenu, hSubMenu, fmt.Sprintf(ui.menuServers, onlineServers, len(items))) {
+				procDestroyMenu.Call(hSubMenu)
+			}
 		}
 	}
 	if len(forwardItems) > 0 {
-		procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 		hSubMenu, _, _ := procCreatePopupMenu.Call()
 		if hSubMenu != 0 {
 			for i, item := range forwardItems {

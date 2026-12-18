@@ -28,6 +28,7 @@ type uiText struct {
 	menuGlobal       string
 	menuPAC          string
 	menuDisabled     string
+	menuServers      string
 	menuForwards     string
 	menuQuit         string
 	tipFormat      string
@@ -60,6 +61,7 @@ var zhUIText = uiText{
 	menuGlobal:       "全局模式",
 	menuPAC:          "PAC 模式",
 	menuDisabled:     "禁用",
+	menuServers:      "服务器 (%d/%d)",
 	menuForwards:     "端口转发 (%d/%d)",
 	menuQuit:         "退出",
 	tipFormat:        "S5Tunnel %s (%s)\n本地: %s",
@@ -91,6 +93,7 @@ var enUIText = uiText{
 	menuGlobal:       "Global Mode",
 	menuPAC:          "PAC Mode",
 	menuDisabled:     "Disabled",
+	menuServers:      "Servers (%d/%d)",
 	menuForwards:     "Port Forwards (%d/%d)",
 	menuQuit:         "Quit",
 	tipFormat:        "S5Tunnel %s (%s)\nLocal: %s",
