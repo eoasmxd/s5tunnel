@@ -22,6 +22,7 @@ Instead of forwarding ports one by one for Home Assistant, Vaultwarden, NAS web 
 - **Zero Internal Port Exposure**: Expose only a single encrypted tunnel entry publicly while keeping internal IPs and service ports completely unreachable from the internet.
 - **Standard TLS & Access Control**: End-to-end standard TLS encryption with dynamic Token authentication, rejecting unauthorized access and invalid probes.
 - **Single-Port Mixed Proxy & PAC Routing**: Serve SOCKS5, HTTP/HTTPS proxy, and PAC auto-configuration on one local port for precise subnet and domain routing.
+- **Static Local Port Forwarding**: Configure `[forward.<name>]` sections to map remote internal or loopback TCP ports directly to fixed local ports for apps without proxy support.
 - **Transparent Bypass Gateway & OpenWrt Plugin**: Includes Linux (`nftables` / `iptables`) bypass gateway scripts and an OpenWrt LuCI plugin supporting targeted HQ private subnet routing without modifying client devices.
 - **Lightweight Cross-Platform & Windows Tray**: Pure Go standard library implementation (zero third-party dependencies) for Linux, Windows, macOS, and Docker, including the single-file Windows tray program `S5Tunnel GUI`.
 
@@ -304,6 +305,14 @@ local_port = 1080
 # Linux transparent proxy (iptables/nftables REDIRECT, Linux only)
 # redir_addr = 0.0.0.0
 # redir_port = 1081
+
+# Static local port forwarding (optional; omit server to auto-route by online server rules and priority)
+# [forward.mysql]
+# local_addr = 127.0.0.1
+# local_port = 13306
+# remote_addr = 192.168.1.100
+# remote_port = 3306
+# server = default
 ```
 
 ### PAC Rules ([conf/pac.ini](conf/pac.ini))

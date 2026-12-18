@@ -100,6 +100,34 @@ func ForwardRedirTarget(conn net.Conn, target string, cfg ClientConfig) {
 	forwardTarget(conn, target, cfg, false)
 }
 
+// ForwardStaticTarget 将本地静态端口转发连接通过隧道转往目标地址，不受本地直连与回环限制。
+// ForwardStaticTarget forwards a static port-forward connection through the tunnel to target, bypassing local direct and loopback restrictions.
+func ForwardStaticTarget(conn net.Conn, target string, serverName string, cfg ClientConfig) {
+	if cfg.Manager == nil {
+		log.Printf("no available server for forward target %s", target)
+		return
+	}
+	node := cfg.Manager.ResolveForward(target, serverName)
+	if node == nil {
+		if serverName != "" {
+			log.Printf("server [%s] unavailable for forward target %s", serverName, target)
+		} else {
+			log.Printf("no available server for forward target %s", target)
+		}
+		return
+	}
+	remoteConn, err := dialServerTunnel(target, node, cfg.Manager)
+	if err != nil {
+		log.Printf("%v", err)
+		return
+	}
+	defer remoteConn.Close()
+
+	if err := Relay(remoteConn, conn); err != nil {
+		log.Printf("relay error: %v", err)
+	}
+}
+
 func forwardTarget(conn net.Conn, target string, cfg ClientConfig, allowDirect bool) {
 	remoteConn, err := dialTarget(target, cfg, allowDirect)
 	if err != nil {

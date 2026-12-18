@@ -27,10 +27,18 @@ type ServerProfile struct {
 	Order      int
 }
 
+type ForwardRule struct {
+	Name       string
+	LocalAddr  string
+	RemoteAddr string
+	ServerName string
+}
+
 type ClientConfig struct {
 	LocalAddr string
 	RedirAddr string
 	PACFile   string
+	Forwards  []ForwardRule
 	Manager   *ServerManager
 }
 
@@ -49,27 +57,42 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 	}
 
 	var (
-		common         map[string]string
-		serverSections []iniSection
-		seenServers    = make(map[string]struct{})
+		common          map[string]string
+		serverSections  []iniSection
+		forwardSections []iniSection
+		seenServers     = make(map[string]struct{})
+		seenForwards    = make(map[string]struct{})
 	)
 	for _, sec := range sections {
 		if sec.Name == "common" {
 			common = sec.Values
 			continue
 		}
-		if !strings.HasPrefix(sec.Name, "server.") {
-			return ClientConfig{}, fmt.Errorf("unsupported section [%s]", sec.Name)
+		if strings.HasPrefix(sec.Name, "server.") {
+			serverName := strings.TrimSpace(sec.Name[len("server."):])
+			if serverName == "" || strings.ContainsAny(serverName, "/ \t") {
+				return ClientConfig{}, fmt.Errorf("invalid server section name [%s]", sec.Name)
+			}
+			if _, exists := seenServers[serverName]; exists {
+				return ClientConfig{}, fmt.Errorf("duplicate server name %q", serverName)
+			}
+			seenServers[serverName] = struct{}{}
+			serverSections = append(serverSections, iniSection{Name: serverName, Values: sec.Values})
+			continue
 		}
-		serverName := strings.TrimSpace(sec.Name[len("server."):])
-		if serverName == "" || strings.ContainsAny(serverName, "/ \t") {
-			return ClientConfig{}, fmt.Errorf("invalid server section name [%s]", sec.Name)
+		if strings.HasPrefix(sec.Name, "forward.") {
+			forwardName := strings.TrimSpace(sec.Name[len("forward."):])
+			if forwardName == "" || strings.ContainsAny(forwardName, "/ \t") {
+				return ClientConfig{}, fmt.Errorf("invalid forward section name [%s]", sec.Name)
+			}
+			if _, exists := seenForwards[forwardName]; exists {
+				return ClientConfig{}, fmt.Errorf("duplicate forward name %q", forwardName)
+			}
+			seenForwards[forwardName] = struct{}{}
+			forwardSections = append(forwardSections, iniSection{Name: forwardName, Values: sec.Values})
+			continue
 		}
-		if _, exists := seenServers[serverName]; exists {
-			return ClientConfig{}, fmt.Errorf("duplicate server name %q", serverName)
-		}
-		seenServers[serverName] = struct{}{}
-		serverSections = append(serverSections, iniSection{Name: serverName, Values: sec.Values})
+		return ClientConfig{}, fmt.Errorf("unsupported section [%s]", sec.Name)
 	}
 	if common == nil {
 		return ClientConfig{}, errors.New("missing [common] section")
@@ -119,17 +142,115 @@ func LoadClientConfig(path string) (ClientConfig, error) {
 		servers = []ServerProfile{profile}
 	}
 
+	serverNames := make(map[string]struct{}, len(servers))
+	for _, srv := range servers {
+		serverNames[srv.Name] = struct{}{}
+	}
+
+	forwards := make([]ForwardRule, 0, len(forwardSections))
+	for _, sec := range forwardSections {
+		rule, err := parseForwardRule(sec.Name, sec.Values)
+		if err != nil {
+			return ClientConfig{}, err
+		}
+		if rule.ServerName != "" {
+			if _, ok := serverNames[rule.ServerName]; !ok {
+				return ClientConfig{}, fmt.Errorf("unknown server %q in [forward.%s]", rule.ServerName, rule.Name)
+			}
+		}
+		forwards = append(forwards, rule)
+	}
+
 	pacFile := filepath.Join(filepath.Dir(path), "pac.ini")
 	cfg := ClientConfig{
 		LocalAddr: localAddr,
 		RedirAddr: redirAddr,
 		PACFile:   pacFile,
+		Forwards:  forwards,
 		Manager:   NewServerManager(servers, pacFile, failThreshold, probeInterval),
 	}
-	if cfg.LocalAddr == "" && cfg.RedirAddr == "" {
+	if cfg.LocalAddr == "" && cfg.RedirAddr == "" && len(cfg.Forwards) == 0 {
 		cfg.LocalAddr = "127.0.0.1:1080"
 	}
+	if err := ValidateClientListenAddrs(cfg); err != nil {
+		return ClientConfig{}, err
+	}
 	return cfg, nil
+}
+
+func parseForwardRule(name string, values map[string]string) (ForwardRule, error) {
+	section := "forward." + name
+	localHost, err := validateHostOnly("local_addr", "local_port", values["local_addr"])
+	if err != nil {
+		return ForwardRule{}, fmt.Errorf("in [%s]: %w", section, err)
+	}
+	if localHost == "" {
+		localHost = "127.0.0.1"
+	}
+	localPort, err := parseMandatoryPort(section, "local_port", values["local_port"])
+	if err != nil {
+		return ForwardRule{}, err
+	}
+
+	remoteHost, err := validateHostOnly("remote_addr", "remote_port", values["remote_addr"])
+	if err != nil {
+		return ForwardRule{}, fmt.Errorf("in [%s]: %w", section, err)
+	}
+	if remoteHost == "" {
+		return ForwardRule{}, fmt.Errorf("remote_addr cannot be empty in [%s]", section)
+	}
+	remotePort, err := parseMandatoryPort(section, "remote_port", values["remote_port"])
+	if err != nil {
+		return ForwardRule{}, err
+	}
+
+	return ForwardRule{
+		Name:       name,
+		LocalAddr:  net.JoinHostPort(localHost, strconv.Itoa(localPort)),
+		RemoteAddr: net.JoinHostPort(remoteHost, strconv.Itoa(remotePort)),
+		ServerName: strings.TrimSpace(values["server"]),
+	}, nil
+}
+
+func parseMandatoryPort(section, key, raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("%s cannot be empty in [%s]", key, section)
+	}
+	port, err := strconv.Atoi(trimmed)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("invalid %s in [%s]: %s", key, section, raw)
+	}
+	return port, nil
+}
+
+// ValidateClientListenAddrs 校验本地代理、透明代理与各静态转发规则的监听地址互不冲突。
+// ValidateClientListenAddrs verifies that local proxy, transparent proxy, and static forward listen addresses do not conflict.
+func ValidateClientListenAddrs(cfg ClientConfig) error {
+	used := make(map[string]string)
+	register := func(addr, owner string) error {
+		if addr == "" {
+			return nil
+		}
+		if prev, exists := used[addr]; exists {
+			return fmt.Errorf("duplicate listen address %s between %s and %s", addr, prev, owner)
+		}
+		used[addr] = owner
+		return nil
+	}
+
+	if err := register(cfg.LocalAddr, "local_addr"); err != nil {
+		return err
+	}
+	if err := register(cfg.RedirAddr, "redir_addr"); err != nil {
+		return err
+	}
+	for _, rule := range cfg.Forwards {
+		if err := register(rule.LocalAddr, fmt.Sprintf("[forward.%s]", rule.Name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseServerProfile(name string, values map[string]string, order int) (ServerProfile, error) {
