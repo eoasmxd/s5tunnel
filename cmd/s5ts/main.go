@@ -48,11 +48,34 @@ func main() {
 		log.Fatalf("init TLS config failed: %v", err)
 	}
 
-	ln, err := tls.Listen("tcp", cfg.BindAddr, tlsCfg)
+	sniRouter := tunnel.NewServerSNIRouter()
+	if err := sniRouter.Register("s5ts", cfg.BindSNIs, func(rawConn net.Conn, peekedBytes []byte) {
+		tlsConn := tls.Server(tunnel.NewPrefixedConn(rawConn, peekedBytes), tlsCfg)
+		handleServer(tlsConn, cfg)
+	}); err != nil {
+		log.Fatalf("register s5ts route failed: %v", err)
+	}
+	for _, forwardRule := range cfg.Forwards {
+		rule := forwardRule
+		if err := sniRouter.Register("forward:"+rule.Name, rule.BindSNIs, newForwardHandler(rule)); err != nil {
+			log.Fatalf("register forward [%s] route failed: %v", rule.Name, err)
+		}
+		if len(rule.BindSNIs) > 0 {
+			log.Printf("forward [%s] registered sni %v -> %s", rule.Name, rule.BindSNIs, rule.TargetAddr)
+		} else {
+			log.Printf("forward [%s] registered default -> %s", rule.Name, rule.TargetAddr)
+		}
+	}
+
+	ln, err := net.Listen("tcp", cfg.BindAddr)
 	if err != nil {
 		log.Fatalf("listen failed %s: %v", cfg.BindAddr, err)
 	}
-	log.Printf("server listening on %s", cfg.BindAddr)
+	if len(cfg.BindSNIs) > 0 {
+		log.Printf("server listening on %s sni %v", cfg.BindAddr, cfg.BindSNIs)
+	} else {
+		log.Printf("server listening on %s", cfg.BindAddr)
+	}
 
 	for {
 		conn, err := ln.Accept()
@@ -60,7 +83,22 @@ func main() {
 			log.Printf("accept error: %v", err)
 			continue
 		}
-		go handleServer(conn, cfg)
+		go sniRouter.Dispatch(conn)
+	}
+}
+
+func newForwardHandler(rule tunnel.ServerForwardRule) tunnel.SNIConnHandler {
+	return func(rawConn net.Conn, peekedBytes []byte) {
+		defer rawConn.Close()
+		targetConn, err := targetDialer.Dial("tcp", rule.TargetAddr)
+		if err != nil {
+			log.Printf("forward [%s] connect target failed %s: %v", rule.Name, rule.TargetAddr, err)
+			return
+		}
+		defer targetConn.Close()
+		if err := tunnel.RelayWithPrefix(targetConn, rawConn, peekedBytes); err != nil {
+			log.Printf("forward [%s] relay error: %v", rule.Name, err)
+		}
 	}
 }
 

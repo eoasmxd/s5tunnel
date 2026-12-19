@@ -31,6 +31,12 @@ msgstr "远端 S5Tunnel 服务端 IP 或域名。"
 msgid "Server Port"
 msgstr "服务端端口"
 
+msgid "Server SNI"
+msgstr "TLS SNI"
+
+msgid "Invalid server SNI hostname (single exact domain, no wildcards or IP)."
+msgstr "无效的 TLS SNI 主机名（仅支持单个具体域名，禁止通配符或 IP）。"
+
 msgid "Token"
 msgstr "连接密码"
 

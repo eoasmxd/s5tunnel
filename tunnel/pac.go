@@ -195,7 +195,7 @@ func parsePACRuleEntry(raw string) (PACNetwork, string, bool, error) {
 // FetchServerPACByProfile 从指定服务端拉取集中维护的 PAC 规则。
 // FetchServerPACByProfile fetches centralized PAC rules from the specified server profile.
 func FetchServerPACByProfile(server ServerProfile) (PACRules, error) {
-	tlsConn, err := ConnectServerWithTLS(server.ServerAddr, server.TLSVerify)
+	tlsConn, err := ConnectServerWithTLSAndSNI(server.ServerAddr, server.TLSServerName(), server.TLSVerify)
 	if err != nil {
 		return PACRules{}, err
 	}

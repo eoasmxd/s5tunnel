@@ -19,12 +19,13 @@ S5Tunnel 是基于 Go 标准库实现（零第三方依赖）的轻量级加密�
 
 ## 核心特性
 
-- **零内网端口暴露**：公网仅开放唯一加密隧道入口，不暴露内网 IP 与业务端口，即可安全访问内网各类服务。
-- **标准 TLS 与访问控制**：全链路采用标准 TLS 加密与 Token 动态认证，拒绝未授权访问与非法探测。
-- **单端口混合代理与 PAC 分流**：同一本地端口同时提供 SOCKS5、HTTP/HTTPS 代理及 PAC 自动分流服务，支持按内网网段与域名精准路由。
-- **静态本地端口转发**：支持配置 `[forward.<名称>]` 将远端内网或远端宿主机回环服务端口直接映射为本机固定端口，兼容未支持代理的原生 TCP 客户端。
-- **透明旁路网关与 OpenWrt 插件**：提供 Linux（`nftables` / `iptables`）旁路网关脚本与 OpenWrt LuCI 图形化插件，支持按总部私网网段精准分流，零终端改造实现分支机构安全入网。
-- **轻量跨平台与 Windows 托盘**：纯 Go 标准库零第三方依赖，支持 Linux / Windows / macOS 与 Docker 部署，另提供单文件 Windows 托盘程序 `S5Tunnel GUI`。
+- **零内网端口暴露**：对外仅开放单一加密入口，不暴露内网 IP 与业务端口。
+- **标准 TLS 与访问控制**：全链路标准 TLS 加密与 Token 动态认证，拒绝未授权探测。
+- **端口 SNI 复用**：支持在同一端口按 TLS SNI 共存隧道与本机站点，无需前置 Nginx。
+- **单端口混合代理与 PAC 分流**：同一本地端口提供 SOCKS5、HTTP/HTTPS 代理及 PAC 自动分流。
+- **静态本地端口转发**：将远端内网端口映射为本机固定端口，兼容不支持代理的客户端。
+- **透明旁路网关与 OpenWrt 插件**：提供 Linux 旁路网关脚本与 OpenWrt LuCI 插件，无需终端安装客户端。
+- **轻量跨平台**：纯 Go 标准库零依赖，支持 Linux / Windows / macOS、Docker 及 Windows 托盘程序。
 
 ---
 
@@ -185,67 +186,43 @@ docker run -d \
 
 公网 VPS 的 `3017` 端口对外只暴露经过标准 TLS 加密与 Token 认证的 `S5Tunnel Server` 单一入口，不裸露任何内网 IP 与业务端口，只需一条穿透配置即可安全访问家中整个局域网。
 
-### 3. 单端口复用 — 基于 Nginx `stream` SNI 将 L4Tunnel、S5Tunnel 与网站全部复用到 443 端口
+### 3. 单端口复用 — 在公网 443 端口复用 S5Tunnel、L4Tunnel 与网站
 
-由于 `S5Tunnel Server` 与 `L4Tunnel Server` 均运行在标准 TLS 之上，且客户端使用域名连接时均会自动携带 TLS SNI，因此**可通过 Nginx 四层 `stream` 模块的 `ssl_preread`，将 `L4Tunnel` 控制通道、`S5Tunnel` 入口以及常规 HTTPS 网站全部复用到公网唯一的 `443` 端口**，公网防火墙无需额外放行 `3007` 或 `3017`：
+无需额外安装 Nginx，即可直接在 `443` 端口按 TLS SNI 复用多种服务，支持多个域名与至多一个无 SNI 兜底。
 
-1. **服务端配置**（仅本地监听，公网防火墙仅放行 `443`）：
-   - **家中 `S5Tunnel Server`（`s5ts.ini`）**：`bind_addr = 127.0.0.1`、`bind_port = 3017`
-   - **公网 VPS 的 `L4Tunnel Server`（`l4ts.ini`）**（无公网 IP 联动 L4Tunnel 时配置）：`bind_addr = 127.0.0.1`、`bind_port = 3007`（配合家中 `L4Tunnel Client` 将本地 `3017` 映射至公网 VPS 本机 `3017` 端口）
-2. **公网 Nginx 配置（`nginx.conf` 顶层 `stream` 块）**：
-   ```nginx
-   stream {
-       map $ssl_preread_server_name $backend_name {
-           # L4Tunnel Server 专用域名（仅在配合 L4Tunnel 时需要）
-           l4t.yourdomain.com    l4tunnel_server;
-           # S5Tunnel Server 专用域名
-           s5t.yourdomain.com    s5tunnel_server;
-           # 其它所有域名，分流给本地 Nginx 七层 HTTPS 站点
-           default               web_backend;
-       }
-
-       upstream l4tunnel_server {
-           server 127.0.0.1:3007;
-       }
-
-       upstream s5tunnel_server {
-           server 127.0.0.1:3017;
-       }
-
-       upstream web_backend {
-           server 127.0.0.1:8443; # 本地 Nginx https server 监听端口
-       }
-
-       server {
-           listen 443;
-           ssl_preread on; # 仅预读 SNI 而不解密 TLS
-           proxy_pass $backend_name;
-       }
-   }
-   ```
-   *（若家里有公网 IP 直接运行 `S5Tunnel Server`，可省略 `l4t.yourdomain.com` 与 `l4tunnel_server` 配置。）*
-3. **客户端配置（全部通过各自域名连接 `443` 端口）**：
-   - **家中 `L4Tunnel Client`（`l4tc.ini`）**：
+1. **有公网 IP（直接由 `s5ts` 复用 `443`）**
+   - 服务端 `s5ts.ini` 监听 `443` 并指定 `bind_sni`，可选配置 `[forward.*]` 将未匹配流量兜底转给本机站点（如 `8443`）：
      ```ini
      [common]
-     server_addr = l4t.yourdomain.com
-     server_port = 443
-     token = your_strong_l4t_token
+     bind_addr = 0.0.0.0
+     bind_port = 443
+     bind_sni = s5t.yourdomain.com
+     token = your_strong_s5t_token
 
-     [s5tunnel]
-     local_ip = 127.0.0.1
-     local_port = 3017
-     remote_port = 3017
+     # 可选：兜底转给本机 Web 服务
+     [forward.web]
+     target_addr = 127.0.0.1
+     target_port = 8443
      ```
-   - **随身电脑 `S5Tunnel Client`（`s5tc.ini`）**：
+     留空 `bind_sni` 时 `s5ts` 作为兜底，仍可搭配带 `bind_sni` 的 `[forward.*]` 规则使用。
+   - 客户端 `s5tc.ini` 连接 `443`（通过 IP 或未注册域名连接时可显式设置 `server_sni`）：
      ```ini
      [common]
      server_addr = s5t.yourdomain.com
      server_port = 443
+     # server_sni = s5t.yourdomain.com
      token = your_strong_s5t_token
      local_addr = 127.0.0.1
      local_port = 1080
      ```
+
+2. **无公网 IP（搭配 [L4Tunnel](https://github.com/eoasmxd/l4tunnel) 内置端口 SNI 复用）**
+   - 公网 VPS 的 `l4ts.ini` 监听 `443` 并设置 `bind_sni = l4t.yourdomain.com`，需要同时托管本机站点时再加 `[forward.web]` 兜底；
+   - 家中 `s5ts.ini` 监听 `127.0.0.1:3017`，家中 `l4tc.ini` 连公网 `443` 并配置 `remote_port = 443`、`remote_sni = s5t.yourdomain.com` 将本地 `3017` 直接复用至公网 `443`；
+   - 随身电脑 `s5tc.ini` 通过 `s5t.yourdomain.com:443` 连接即可。
+
+3. **配合 Nginx 使用（可选）**
+   - 若公网 `443` 已由 Nginx 托管，将 `s5ts`（或 `l4ts`）设为监听本地回环端口，在 Nginx `stream` 中开启 `ssl_preread` 按域名透传至对应回环端口，客户端仍连接公网 `443` 即可。
 
 ### 4. 分支机构单向内网接入 — Linux / OpenWrt 旁路网关访问总部 ERP / OA
 
@@ -290,9 +267,16 @@ docker run -d \
 [common]
 bind_addr = 0.0.0.0
 bind_port = 3017
+# bind_sni = s5t.example.com
 token = 12345678
 # tls_cert_file = ./server.crt
 # tls_key_file = ./server.key
+
+# 可选：同端口静态 SNI 转发，不支持单独指定 bind_addr/bind_port
+# [forward.web]
+# bind_sni = www.example.com,*.web.example.com
+# target_addr = 127.0.0.1
+# target_port = 8443
 ```
 
 ### S5Tunnel Client ([conf/s5tc.ini](conf/s5tc.ini))
@@ -301,6 +285,7 @@ token = 12345678
 [common]
 server_addr = 127.0.0.1
 server_port = 3017
+# server_sni = s5t.example.com
 token = 12345678
 # tls_verify = true
 local_addr = 127.0.0.1
