@@ -247,7 +247,7 @@ func dialServerTunnel(target string, node *ServerNode, mgr *ServerManager) (net.
 	if node == nil {
 		return nil, fmt.Errorf("no available server for target %s", target)
 	}
-	tlsConn, err := ConnectServerWithTLS(node.Profile.ServerAddr, node.Profile.TLSVerify)
+	tlsConn, err := ConnectServerWithTLSAndSNI(node.Profile.ServerAddr, node.Profile.TLSServerName(), node.Profile.TLSVerify)
 	if err != nil {
 		wrapped := fmt.Errorf("connect server failed [%s] %s: %w", node.Profile.Name, node.Profile.ServerAddr, err)
 		mgr.RecordFailure(node, wrapped)

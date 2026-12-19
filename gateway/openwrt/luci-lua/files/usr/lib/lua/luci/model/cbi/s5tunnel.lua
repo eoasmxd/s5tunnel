@@ -92,6 +92,32 @@ local function is_valid_ipv4_cidr(entry)
 	return true
 end
 
+local function is_valid_server_sni(value)
+	local normalized = trim(tostring(value or "")):lower()
+	normalized = (normalized:gsub("%.$", ""))
+	if normalized == "" or normalized:find("[%s,*:]") then
+		return false
+	end
+	if normalized:sub(1, 1) == "." or normalized:find("%.%.") then
+		return false
+	end
+	if is_valid_ipv4_cidr(normalized) then
+		return false
+	end
+	for label in normalized:gmatch("[^.]+") do
+		if #label == 0 or #label > 63 then
+			return false
+		end
+		if label:sub(1, 1) == "-" or label:sub(-1) == "-" then
+			return false
+		end
+		if not label:match("^[a-z0-9_-]+$") then
+			return false
+		end
+	end
+	return true
+end
+
 local function parse_subnet_lines(value)
 	local list = {}
 	local seen = {}
@@ -401,6 +427,21 @@ option = server_section:option(Value, "server_port", translate("Server Port"))
 option.datatype = "port"
 option.default = "3017"
 option.rmempty = false
+
+option = server_section:option(Value, "server_sni", translate("Server SNI"))
+option.rmempty = true
+function option.validate(self, value, section)
+	local trimmed = trim(tostring(value or ""))
+	if trimmed == "" then
+		return ""
+	end
+	if not is_valid_server_sni(trimmed) then
+		return nil, translate("Invalid server SNI hostname (single exact domain, no wildcards or IP).")
+	end
+	local normalized = trimmed:lower()
+	normalized = (normalized:gsub("%.$", ""))
+	return normalized
+end
 
 option = server_section:option(Value, "token", translate("Token"))
 option.password = true

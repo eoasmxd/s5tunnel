@@ -21,10 +21,24 @@ const (
 type ServerProfile struct {
 	Name       string
 	ServerAddr string
+	ServerSNI  string
 	Token      string
 	TLSVerify  bool
 	Priority   int
 	Order      int
+}
+
+// TLSServerName 返回连接服务端时使用的 TLS SNI 主机名。
+// TLSServerName returns the TLS SNI hostname used when connecting to the server.
+func (profile ServerProfile) TLSServerName() string {
+	if profile.ServerSNI != "" {
+		return profile.ServerSNI
+	}
+	host, _, err := net.SplitHostPort(profile.ServerAddr)
+	if err == nil {
+		return host
+	}
+	return profile.ServerAddr
 }
 
 type ForwardRule struct {
@@ -42,12 +56,22 @@ type ClientConfig struct {
 	Manager   *ServerManager
 }
 
+// ServerForwardRule 服务端单端口静态 SNI 转发规则。
+// ServerForwardRule holds a server-side static SNI forwarding rule on the common listen port.
+type ServerForwardRule struct {
+	Name       string
+	BindSNIs   []string
+	TargetAddr string
+}
+
 type ServerConfig struct {
 	BindAddr    string
+	BindSNIs    []string
 	Token       string
 	TLSCertFile string
 	TLSKeyFile  string
 	PACFile     string
+	Forwards    []ServerForwardRule
 }
 
 func LoadClientConfig(path string) (ClientConfig, error) {
@@ -284,9 +308,19 @@ func parseServerProfile(name string, values map[string]string, order int) (Serve
 		priority = parsedPriority
 	}
 
+	var serverSNI string
+	if rawSNI := strings.TrimSpace(values["server_sni"]); rawSNI != "" {
+		normalizedSNI, err := NormalizeExactSNI(rawSNI)
+		if err != nil {
+			return ServerProfile{}, fmt.Errorf("invalid server_sni in [%s]: %w", name, err)
+		}
+		serverSNI = normalizedSNI
+	}
+
 	return ServerProfile{
 		Name:       name,
 		ServerAddr: net.JoinHostPort(serverHost, strconv.Itoa(serverPort)),
+		ServerSNI:  serverSNI,
 		Token:      values["token"],
 		TLSVerify:  tlsVerify,
 		Priority:   priority,
@@ -346,34 +380,103 @@ func NormalizeLocalAddr(addr string) string {
 }
 
 func LoadServerConfig(path string) (ServerConfig, error) {
-	sec, err := parseCommonIni(path)
+	sections, err := parseIniSections(path)
 	if err != nil {
 		return ServerConfig{}, err
 	}
 
-	bindHost, err := validateHostOnly("bind_addr", "bind_port", sec["bind_addr"])
+	var (
+		common          map[string]string
+		forwardSections []iniSection
+		seenForwards    = make(map[string]struct{})
+	)
+	for _, sec := range sections {
+		if sec.Name == "common" {
+			common = sec.Values
+			continue
+		}
+		if strings.HasPrefix(sec.Name, "forward.") {
+			forwardName := strings.TrimSpace(sec.Name[len("forward."):])
+			if forwardName == "" || strings.ContainsAny(forwardName, "/ \t") {
+				return ServerConfig{}, fmt.Errorf("invalid forward section name [%s]", sec.Name)
+			}
+			if _, exists := seenForwards[forwardName]; exists {
+				return ServerConfig{}, fmt.Errorf("duplicate forward name %q", forwardName)
+			}
+			seenForwards[forwardName] = struct{}{}
+			forwardSections = append(forwardSections, iniSection{Name: forwardName, Values: sec.Values})
+			continue
+		}
+		return ServerConfig{}, fmt.Errorf("unsupported section [%s]", sec.Name)
+	}
+	if common == nil {
+		return ServerConfig{}, errors.New("missing [common] section")
+	}
+
+	bindHost, err := validateHostOnly("bind_addr", "bind_port", common["bind_addr"])
 	if err != nil {
 		return ServerConfig{}, err
 	}
 	if bindHost == "" {
 		bindHost = "0.0.0.0"
 	}
-	bindPort, err := parseRequiredPort("bind_port", sec["bind_port"], 3017)
+	bindPort, err := parseRequiredPort("bind_port", common["bind_port"], 3017)
 	if err != nil {
 		return ServerConfig{}, err
+	}
+	bindSNIs, err := ParseSNIList(common["bind_sni"])
+	if err != nil {
+		return ServerConfig{}, fmt.Errorf("invalid bind_sni in [common]: %w", err)
+	}
+
+	forwards := make([]ServerForwardRule, 0, len(forwardSections))
+	for _, sec := range forwardSections {
+		rule, parseErr := parseServerForwardRule(sec.Name, sec.Values)
+		if parseErr != nil {
+			return ServerConfig{}, parseErr
+		}
+		forwards = append(forwards, rule)
 	}
 
 	cfg := ServerConfig{
 		BindAddr:    net.JoinHostPort(bindHost, strconv.Itoa(bindPort)),
-		Token:       sec["token"],
-		TLSCertFile: sec["tls_cert_file"],
-		TLSKeyFile:  sec["tls_key_file"],
+		BindSNIs:    bindSNIs,
+		Token:       common["token"],
+		TLSCertFile: common["tls_cert_file"],
+		TLSKeyFile:  common["tls_key_file"],
 		PACFile:     filepath.Join(filepath.Dir(path), "pac.ini"),
+		Forwards:    forwards,
 	}
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return ServerConfig{}, errors.New("tls_cert_file and tls_key_file must be set together")
 	}
 	return cfg, nil
+}
+
+func parseServerForwardRule(forwardName string, values map[string]string) (ServerForwardRule, error) {
+	section := "forward." + forwardName
+	bindSNIs, err := ParseSNIList(values["bind_sni"])
+	if err != nil {
+		return ServerForwardRule{}, fmt.Errorf("invalid bind_sni in [%s]: %w", section, err)
+	}
+
+	targetHost, err := validateHostOnly("target_addr", "target_port", values["target_addr"])
+	if err != nil {
+		return ServerForwardRule{}, fmt.Errorf("in [%s]: %w", section, err)
+	}
+	if targetHost == "" {
+		targetHost = "127.0.0.1"
+	}
+	targetPort, err := parseMandatoryPort(section, "target_port", values["target_port"])
+	if err != nil {
+		return ServerForwardRule{}, err
+	}
+
+	return ServerForwardRule{
+		Name:       forwardName,
+		BindSNIs:   bindSNIs,
+		TargetAddr: net.JoinHostPort(targetHost, strconv.Itoa(targetPort)),
+	}, nil
 }
 
 func validateHostOnly(addrKey, portKey, raw string) (string, error) {

@@ -19,12 +19,13 @@ Instead of forwarding ports one by one for Home Assistant, Vaultwarden, NAS web 
 
 ## Key Features
 
-- **Zero Internal Port Exposure**: Expose only a single encrypted tunnel entry publicly while keeping internal IPs and service ports completely unreachable from the internet.
-- **Standard TLS & Access Control**: End-to-end standard TLS encryption with dynamic Token authentication, rejecting unauthorized access and invalid probes.
-- **Single-Port Mixed Proxy & PAC Routing**: Serve SOCKS5, HTTP/HTTPS proxy, and PAC auto-configuration on one local port for precise subnet and domain routing.
-- **Static Local Port Forwarding**: Configure `[forward.<name>]` sections to map remote internal or loopback TCP ports directly to fixed local ports for apps without proxy support.
-- **Transparent Bypass Gateway & OpenWrt Plugin**: Includes Linux (`nftables` / `iptables`) bypass gateway scripts and an OpenWrt LuCI plugin supporting targeted HQ private subnet routing without modifying client devices.
-- **Lightweight Cross-Platform & Windows Tray**: Pure Go standard library implementation (zero third-party dependencies) for Linux, Windows, macOS, and Docker, including the single-file Windows tray program `S5Tunnel GUI`.
+- **Zero Internal Port Exposure**: Expose a single encrypted entry point publicly without revealing internal IPs or service ports.
+- **Standard TLS & Access Control**: End-to-end standard TLS encryption with dynamic Token authentication to reject unauthorized probes.
+- **Port SNI Multiplexing**: Share one port across the tunnel and local websites by TLS SNI without Nginx.
+- **Single-Port Mixed Proxy & PAC Routing**: Provide SOCKS5, HTTP/HTTPS proxy, and PAC auto-configuration on one local port.
+- **Static Local Port Forwarding**: Map remote internal ports to fixed local ports for clients without proxy support.
+- **Transparent Bypass Gateway & OpenWrt Plugin**: Includes Linux bypass gateway scripts and an OpenWrt LuCI plugin with zero per-device client setup.
+- **Lightweight Cross-Platform**: Pure Go standard library with zero dependencies for Linux, Windows, macOS, Docker, and a Windows tray app.
 
 ---
 
@@ -182,67 +183,43 @@ When your home broadband is behind CGNAT with no public IP, you do not need to c
 
 The VPS port `3017` exposes only a single TLS-encrypted and Token-authenticated `S5Tunnel Server` entry—no internal IP or application UI is ever exposed publicly, and a single rule unlocks access to your entire home subnet.
 
-### 3. Single-Port Multiplexing — Share Public Port 443 Across L4Tunnel, S5Tunnel, and Websites via Nginx `stream` SNI
+### 3. Single-Port Multiplexing — Share Public Port 443 Across S5Tunnel, L4Tunnel, and Websites
 
-Because both `S5Tunnel Server` and `L4Tunnel Server` run over standard TLS and their clients automatically send TLS SNI when configured with domain names, **you can multiplex the `L4Tunnel` control channel, the `S5Tunnel` entry point, and your regular HTTPS websites onto the single public port `443` using Nginx's Layer-4 `stream` module and `ssl_preread`**—no need to open `3007` or `3017` on your public firewall:
+Without Nginx, you can multiplex multiple services on port `443` by TLS SNI, supporting multiple hostnames and at most one non-SNI fallback.
 
-1. **Server Setup** (loopback-only listeners; firewall only exposes port `443`):
-   - **Home `S5Tunnel Server` (`s5ts.ini`)**: `bind_addr = 127.0.0.1`, `bind_port = 3017`
-   - **Public VPS `L4Tunnel Server` (`l4ts.ini`)** (when paired with L4Tunnel behind CGNAT): `bind_addr = 127.0.0.1`, `bind_port = 3007` (with home `L4Tunnel Client` forwarding local `3017` to port `3017` on the VPS)
-2. **Public Nginx Configuration (top-level `stream` block in `nginx.conf`)**:
-   ```nginx
-   stream {
-       map $ssl_preread_server_name $backend_name {
-           # Dedicated domain for L4Tunnel Server (only needed when using L4Tunnel)
-           l4t.yourdomain.com    l4tunnel_server;
-           # Dedicated domain for S5Tunnel Server
-           s5t.yourdomain.com    s5tunnel_server;
-           # All other domains -> route to local Nginx Layer-7 HTTPS
-           default               web_backend;
-       }
-
-       upstream l4tunnel_server {
-           server 127.0.0.1:3007;
-       }
-
-       upstream s5tunnel_server {
-           server 127.0.0.1:3017;
-       }
-
-       upstream web_backend {
-           server 127.0.0.1:8443; # Local Nginx https server
-       }
-
-       server {
-           listen 443;
-           ssl_preread on; # Inspect SNI without terminating TLS
-           proxy_pass $backend_name;
-       }
-   }
-   ```
-   *(If your home network has a public IP running `S5Tunnel Server` directly, simply omit `l4t.yourdomain.com` and `l4tunnel_server`.)*
-3. **Client Configurations (both connect via port `443` using dedicated domain names)**:
-   - **Home `L4Tunnel Client` (`l4tc.ini`)**:
+1. **With a Public IP (multiplex directly on `s5ts`)**
+   - Configure `s5ts.ini` on `443` with `bind_sni`, and optionally add `[forward.*]` to forward unmatched traffic to a local site such as `8443`:
      ```ini
      [common]
-     server_addr = l4t.yourdomain.com
-     server_port = 443
-     token = your_strong_l4t_token
+     bind_addr = 0.0.0.0
+     bind_port = 443
+     bind_sni = s5t.yourdomain.com
+     token = your_strong_s5t_token
 
-     [s5tunnel]
-     local_ip = 127.0.0.1
-     local_port = 3017
-     remote_port = 3017
+     # Optional: fallback to a local web server
+     [forward.web]
+     target_addr = 127.0.0.1
+     target_port = 8443
      ```
-   - **Laptop `S5Tunnel Client` (`s5tc.ini`)**:
+     When `bind_sni` is omitted, `s5ts` acts as the fallback and can still coexist with named `[forward.*]` rules.
+   - Connect `s5tc.ini` to `443` and set `server_sni` when connecting by IP or an unregistered hostname:
      ```ini
      [common]
      server_addr = s5t.yourdomain.com
      server_port = 443
+     # server_sni = s5t.yourdomain.com
      token = your_strong_s5t_token
      local_addr = 127.0.0.1
      local_port = 1080
      ```
+
+2. **Without a Public IP (paired with [L4Tunnel](https://github.com/eoasmxd/l4tunnel) built-in SNI multiplexing)**
+   - Run `l4ts` on public VPS port `443` with `bind_sni = l4t.yourdomain.com`, adding `[forward.web]` if you also host a local site;
+   - Run home `s5ts` on `127.0.0.1:3017`, and configure home `l4tc` to connect to `443` with `remote_port = 443` and `remote_sni = s5t.yourdomain.com`;
+   - Point your laptop `s5tc` to `s5t.yourdomain.com:443`.
+
+3. **Using with Nginx (Optional)**
+   - If port `443` is already managed by Nginx, run `s5ts` or `l4ts` on a loopback port, enable `ssl_preread` in Nginx `stream` to pass traffic by hostname to that loopback port, and connect clients to public `443`.
 
 ### 4. Branch Office Unidirectional Intranet Access — Linux / OpenWrt Bypass Gateway for HQ ERP / OA
 
@@ -287,9 +264,16 @@ For full network topology, kernel tuning, firewall rules, and LuCI plugin instal
 [common]
 bind_addr = 0.0.0.0
 bind_port = 3017
+# bind_sni = s5t.example.com
 token = 12345678
 # tls_cert_file = ./server.crt
 # tls_key_file = ./server.key
+
+# Optional: static SNI forwarding on the [common] listen port; bind_addr/bind_port here are ignored
+# [forward.web]
+# bind_sni = www.example.com,*.web.example.com
+# target_addr = 127.0.0.1
+# target_port = 8443
 ```
 
 ### S5Tunnel Client ([conf/s5tc.ini](conf/s5tc.ini))
@@ -298,6 +282,7 @@ token = 12345678
 [common]
 server_addr = 127.0.0.1
 server_port = 3017
+# server_sni = s5t.example.com
 token = 12345678
 # tls_verify = true
 local_addr = 127.0.0.1

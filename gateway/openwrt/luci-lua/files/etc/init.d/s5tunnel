@@ -138,7 +138,7 @@ collect_uci_list() {
 
 collect_server_section() {
 	local section="$1"
-	local srv_enabled srv_name srv_addr srv_port srv_token srv_tls_verify srv_priority srv_tls_value
+	local srv_enabled srv_name srv_addr srv_port srv_sni srv_token srv_tls_verify srv_priority srv_tls_value
 
 	config_get_bool srv_enabled "$section" enabled 1
 	if [ "$srv_enabled" != "1" ]; then
@@ -148,6 +148,7 @@ collect_server_section() {
 	config_get srv_name "$section" name ""
 	config_get srv_addr "$section" server_addr ""
 	config_get srv_port "$section" server_port "3017"
+	config_get srv_sni "$section" server_sni ""
 	config_get srv_token "$section" token ""
 	config_get_bool srv_tls_verify "$section" tls_verify 0
 	config_get srv_priority "$section" priority "0"
@@ -155,6 +156,7 @@ collect_server_section() {
 	srv_name="$(printf '%s' "$srv_name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	srv_addr="$(printf '%s' "$srv_addr" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	srv_port="$(printf '%s' "$srv_port" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	srv_sni="$(printf '%s' "$srv_sni" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	srv_priority="$(printf '%s' "$srv_priority" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 
 	[ -n "$srv_port" ] || srv_port="3017"
@@ -197,6 +199,9 @@ collect_server_section() {
 			printf '\n[server.%s]\n' "$srv_name"
 			printf 'server_addr = %s\n' "$srv_addr"
 			printf 'server_port = %s\n' "$srv_port"
+			if [ -n "$srv_sni" ]; then
+				printf 'server_sni = %s\n' "$srv_sni"
+			fi
 			printf 'token = %s\n' "$srv_token"
 			printf 'tls_verify = %s\n' "$srv_tls_value"
 			printf 'priority = %s\n' "$srv_priority"

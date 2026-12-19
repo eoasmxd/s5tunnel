@@ -56,6 +56,12 @@ func (c *bufConn) CloseWrite() error {
 }
 
 func ConnectServerWithTLS(addr string, tlsVerify bool) (net.Conn, error) {
+	return ConnectServerWithTLSAndSNI(addr, "", tlsVerify)
+}
+
+// ConnectServerWithTLSAndSNI 建立 TLS 连接并支持指定独立的服务端 SNI 主机名。
+// ConnectServerWithTLSAndSNI dials a TLS connection with an optional explicit server SNI hostname.
+func ConnectServerWithTLSAndSNI(addr, serverSNI string, tlsVerify bool) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   defaultDialTimeout,
 		KeepAlive: defaultKeepAlive,
@@ -65,8 +71,11 @@ func ConnectServerWithTLS(addr string, tlsVerify bool) (net.Conn, error) {
 		return nil, err
 	}
 
-	host, _, _ := net.SplitHostPort(addr)
-	tlsCfg := NewClientTLSConfig(host, tlsVerify)
+	tlsServerName := serverSNI
+	if tlsServerName == "" {
+		tlsServerName, _, _ = net.SplitHostPort(addr)
+	}
+	tlsCfg := NewClientTLSConfig(tlsServerName, tlsVerify)
 
 	tlsConn := tls.Client(rawConn, tlsCfg)
 	_ = tlsConn.SetDeadline(time.Now().Add(defaultDialTimeout))
