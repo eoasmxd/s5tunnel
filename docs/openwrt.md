@@ -2,19 +2,15 @@
 
 English | [简体中文](openwrt.zh.md) · [Back to Project Home](../README.md)
 
-`gateway/openwrt/luci-lua/` provides a minimal LuCI web UI and init service for **OpenWrt / ImmortalWrt 18.06–21.02** (Lua CBI + `fw3` `iptables/ipset` + `procd` + `opkg`), packaging the static `s5tc` binary, inline transparent proxy rules, service scripts, and bilingual translations into a single SDK-free `.ipk`.
+`gateway/openwrt/luci-lua/` provides a lightweight LuCI plugin for **OpenWrt / ImmortalWrt 18.06–21.02**, packaging the static `S5Tunnel Client` binary, init script, transparent proxy rules, and bilingual UI into a single `.ipk`.
 
-> **Compatibility Note**:  
-> - For **OpenWrt 18.06–21.02** (Lua LuCI + `fw3`), install this `.ipk` plugin.  
-> - For LuCI-less firmware or **OpenWrt 22.03+** (`fw4` / `nftables`), use `gateway/s5t-gw-openwrt.sh` included in the Linux release archive (auto-detects `fw4`/`nftables`; see [gateway.md](gateway.md)).
+> **Compatibility**: Use this plugin on OpenWrt 18.06–21.02 (Lua LuCI + `fw3`). For LuCI-less firmware or OpenWrt 22.03+ (`fw4` / `nftables`), use `gateway/s5t-gw-openwrt.sh` from the Linux release archive; see [gateway.md](gateway.md).
 
 ---
 
 ## 1. Installation & Removal
 
-### 1.1 Mainstream Release Packages
-
-GitHub Releases ship three ready-to-use packages with `/usr/bin/s5tc` bundled:
+GitHub Releases provide three ready-to-use packages with `/usr/bin/s5tc` bundled:
 
 | OpenWrt Package | Target Hardware |
 | :--- | :--- |
@@ -22,119 +18,91 @@ GitHub Releases ship three ready-to-use packages with `/usr/bin/s5tc` bundled:
 | `luci-app-s5tunnel_<ver>_aarch64_generic.ipk` | R2S / R4S / R5S, MT798x, and other ARM64 routers |
 | `luci-app-s5tunnel_<ver>_mipsel_24kc.ipk` | MT7621 and other little-endian MIPS routers (`softfloat`) |
 
-### 1.2 Install / Remove Commands
-
 ```sh
+# Run opkg update only if missing dependencies (luci-base, ipset, resolveip)
 opkg update
 opkg install luci-app-s5tunnel_<ver>_<arch>.ipk
 
-# Optional: install dns2socks if forwarding internal HQ DNS domains
+# Optional: install dns2socks when forwarding private HQ DNS domains
 opkg install dns2socks
 
-# Uninstall (stops service and cleans up firewall/ucitrack hooks)
+# Uninstall and clean up service/firewall hooks
 opkg remove luci-app-s5tunnel
 ```
 
-`/etc/config/s5tunnel` is listed in `conffiles`, so user settings are preserved across package upgrades.
+`/etc/config/s5tunnel` is listed in `conffiles`, so existing settings are preserved across upgrades.
 
 ---
 
-## 2. Quick Setup: Branch Office Access to HQ ERP / OA
+## 2. Quick Setup: Branch Office Access to HQ Intranet
 
 Open **`Services -> S5Tunnel`** in LuCI (supports English and Simplified Chinese automatically).
 
-### 2.1 Basic Tunnel Settings
-- **Enable**: Check to enable
-- **Server Address**: HQ `S5Tunnel Server` public domain or IP (e.g., `hq.yourcompany.com` or `203.0.113.10`)
-- **Server Port**: e.g., `3017`
-- **Token**: Matching authentication token from HQ `s5ts.ini`
-- **Verify TLS Certificate**: Check if HQ uses a publicly trusted CA certificate; leave unchecked for self-signed certs
+### 2.1 Add Server Nodes
+Add one or more entries under **Servers** (routed by PAC specificity and priority):
+- **Enable**: Toggle on
+- **Name**: Unique server identifier
+- **Server Address**: HQ `S5Tunnel Server` domain or IP, e.g. `hq.yourcompany.com`
+- **Server Port**: e.g. `3017`
+- **Server SNI (optional)**: Explicit TLS SNI hostname; defaults to Server Address when empty
+- **Token**: Matching `token` in HQ `s5ts.ini`
+- **Verify TLS**: Enable for trusted CA certificates; leave off for self-signed certificates
+- **Priority**: Smaller value means higher priority
 
-### 2.2 Transparent Proxy (`subnet` mode recommended)
-- **Enable Transparent Proxy**: Check to enable
-- **Transparent Proxy Port**: Default `1081`
-- **LAN Interfaces**: Select inbound interface(s) listed dynamically with IPv4 addresses (e.g., `br-lan (192.168.10.1)` or `eth0 (192.168.10.2)`)
-- **Proxy Mode**: Select **`Subnet (Proxy Specified Subnets Only)`** (`subnet`)
-- **Target Proxy Subnets**: Enter HQ internal subnets or hosts one per line (empty lines and `#` comments are ignored):
-  ```text
-  # HQ ERP / OA / Internal Git subnets
-  10.10.0.0/16
-  ```
-- **Reject QUIC (UDP 443)**: Recommended enabled (only applies to target subnets)
-- **Proxy Router Traffic** / **Enable MASQUERADE**: Both disabled by default; keep `MASQUERADE` off on main routers and standard bypass routers unless a stateful firewall drops asymmetric direct packets
+### 2.2 General Settings & Transparent Proxy
+- **Enable**: Main switch (at least one enabled server is required)
+- **Fail Threshold / Probe Interval**: Defaults to `10` and `5m`
+- **Enable Transparent Proxy**: Enable on port `1081`
+- **LAN Interfaces**: Select inbound interfaces such as `br-lan` or bypass gateway `eth0`
+- **Proxy Mode**: Choose **Subnet (`subnet`)** and list HQ private subnets one per line under **Target Proxy Subnets**, e.g. `10.10.0.0/16`
+- **Reject QUIC**: Keep enabled to trigger fast TCP fallback
+- **Proxy Router Traffic / Enable `MASQUERADE`**: Both default to off; enable `MASQUERADE` only if a strict stateful firewall drops asymmetric direct packets
 
-### 2.3 Optional: Private HQ Domain Resolution (`DNS2SOCKS`)
+> For bypass gateway setups, set the main router's DHCP default gateway option to this router's IP, or point selected clients to it.
 
-If HQ ERP / OA relies on private internal hostnames (e.g., `erp.corp.local`):
-1. In **S5Tunnel**:
-   - Check **Enable Local Proxy** (default `0.0.0.0:1080`)
-   - Check **Enable DNS2SOCKS**
-   - Keep **DNS Listen Port** at `5335`
-   - Set **Upstream DNS Server** to HQ's internal DNS (`IP:PORT`, e.g., `10.10.0.53:53`; left empty by default, and `dns2socks` is skipped if left blank)
-2. In **`Network -> DHCP and DNS -> General Settings -> DNS forwardings`**, forward only the private domain suffix while leaving all regular internet queries on local ISP DNS:
+### 2.3 Optional: Resolve Private HQ Domains (`DNS2SOCKS`)
+1. Enable both **Enable Local Proxy** and **Enable DNS2SOCKS**, keep listen port `5335`, and set **Upstream DNS Server** to HQ internal DNS, e.g. `10.10.0.53:53`.
+2. In OpenWrt **`Network -> DHCP and DNS -> General Settings -> DNS forwardings`**, add:
    ```text
    /corp.local/127.0.0.1#5335
    ```
-   *(If `Server Address` uses a domain name such as `hq.yourcompany.com`, ensure it resolves via direct local DNS rather than `127.0.0.1#5335` to avoid startup resolution loops.)*
+   If the server address is a domain name, keep that domain resolving via direct local DNS to avoid startup deadlock.
 
 ---
 
-## 3. UCI Configuration Reference (`/etc/config/s5tunnel`)
+## 3. Configuration Storage
 
-All persistent settings live in `/etc/config/s5tunnel` (`NamedSection 'main'`), which renders `/var/etc/s5tc.ini` (`0600`) in tmpfs on startup:
-
-| Option | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `'0'` | Master service switch |
-| `server_addr` | `string` | `''` | Remote `S5Tunnel Server` IP or domain (without port) |
-| `server_port` | `port` | `'3017'` | Remote `S5Tunnel Server` port |
-| `token` | `string` | `''` | Shared authentication token |
-| `tls_verify` | `bool` | `'0'` | Verify server certificate against system CAs |
-| `local_enabled` | `bool` | `'1'` | Enable local SOCKS5/HTTP mixed proxy |
-| `local_addr` | `ip4addr` | `'0.0.0.0'` | Local mixed proxy listen address |
-| `local_port` | `port` | `'1080'` | Local mixed proxy listen port |
-| `redir_enabled` | `bool` | `'0'` | Enable transparent TCP proxy |
-| `redir_port` | `port` | `'1081'` | Transparent proxy port (`redir_addr` fixed to `0.0.0.0`) |
-| `lan_if` | `string` | `''` | Space-separated inbound interface name(s) |
-| `redir_mode` | `enum` | `'subnet'` | `subnet` (proxy specified subnets only) or `global` (bypass list) |
-| `bypass_private` | `bool` | `'1'` | `global` mode only: auto-bypass RFC1918 & CGNAT ranges |
-| `bypass_subnets` | `list(cidr4)` | empty | `global` mode only: extra IPv4/CIDR bypass list |
-| `proxy_subnets` | `list(cidr4)` | empty | `subnet` mode only: target IPv4/CIDR proxy list |
-| `reject_quic` | `bool` | `'1'` | Return `ICMP Port Unreachable` on target UDP 443 |
-| `self_proxy` | `bool` | `'0'` | Proxy TCP connections initiated by the router itself (`OUTPUT`) |
-| `masquerade` | `bool` | `'0'` | Attach `POSTROUTING MASQUERADE` on `lan_if` |
-| `dns_enabled` | `bool` | `'0'` | Manage `dns2socks` alongside `s5tc` (requires `local_enabled='1'`) |
-| `dns_port` | `port` | `'5335'` | Local `127.0.0.1` listen port for `dns2socks` |
-| `dns_upstream` | `hostport` | `''` | Remote upstream DNS (`IP:PORT`, e.g., `10.10.0.53:53`) |
+Persistent settings live in `/etc/config/s5tunnel` with a `main` section and one or more `server` sections (`config server`). At startup, the init script renders `/var/etc/s5tc.ini` on tmpfs with mode `0600` and always sets `redir_addr = 0.0.0.0`.
 
 ---
 
-## 4. Verification & Troubleshooting
+## 4. Troubleshooting & Notes
 
 ```sh
 busybox ps -w | grep -E 's5tc|dns2socks'
 netstat -tulnp | grep -E '1080|1081|5335'
 ipset list s5tunnel_bypass
-ipset list s5tunnel_proxy -t
 iptables -t nat -L S5TUNNEL -n -v
-iptables -t filter -L S5TUNNEL_QUIC -n -v
 logread | grep -iE 's5tunnel|s5tc|dns2socks' | tail -n 30
+cat /var/etc/s5tc.ini
 ```
 
-Notes:
-- **`linux/386` unsupported**: Transparent proxy redirection is unsupported on 32-bit x86; mainstream router architectures (`x86_64`, `aarch64`, `arm`, `mips`, `mipsle`, `mips64le`) are supported.
-- **`fw3` reload persistence**: `/var/etc/s5tunnel.include` and `firewall.s5tunnel` automatically restore chains when `/etc/init.d/firewall reload` runs.
-- **DDNS & IPv6**: Re-apply or run `/etc/init.d/s5tunnel reload` if a DDNS server IP changes; firewall rules are IPv4-only.
+- **No `linux/386` support**: Transparent proxy redirect is unsupported on 32-bit x86; common router architectures are supported.
+- **Firewall reload persistence**: Automatically registers `/var/etc/s5tunnel.include` and `firewall.s5tunnel` so `fw3` reloads restore the proxy chains.
+- **DDNS updates**: After a server IP change, click Save & Apply or run `/etc/init.d/s5tunnel reload` to refresh bypass sets.
+- **IPv6 note**: Transparent proxy rules cover IPv4 only.
 
 ---
 
-## 5. Custom Packaging (No OpenWrt SDK Required)
+## 5. Manual Packaging (No OpenWrt SDK Required)
+
+Building `.lmo` translation files requires **`python3`** (or `python`):
 
 ```sh
-# Build all 3 mainstream .ipk packages from the repository root
+# Option 1: Build all 3 mainstream architectures via Makefile
 make openwrt
 
-# Or package a custom binary/version directly
+# Option 2: Package a custom binary, version, and output directory
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-s -w" -o /tmp/s5tc ./cmd/s5tc
 sh ./gateway/openwrt/luci-lua/pack-ipk.sh \
   --version 1.1.0 \
@@ -143,3 +111,4 @@ sh ./gateway/openwrt/luci-lua/pack-ipk.sh \
   --out-dir ./packages
 ```
 
+`pack-ipk.sh` defaults the `control` `Architecture` field to `all` for broader sub-architecture compatibility; pass `--pkg-arch <arch>` to pin an exact architecture.
