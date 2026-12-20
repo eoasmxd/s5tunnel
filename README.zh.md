@@ -1,19 +1,18 @@
-# S5Tunnel（安全访问内网的轻量加密代理隧道）
+# S5Tunnel
 
 [English](README.md) | 简体中文
 
-S5Tunnel 是基于 Go 标准库实现（零第三方依赖）的轻量级加密代理隧道工具，专注于**在不暴露内网 IP 与业务端口到公网的前提下，安全访问家庭或办公私有内网资源**。
+S5Tunnel 是一个零第三方依赖、纯 Go 标准库实现的轻量级加密代理隧道工具，用于在**不向公网暴露内网 IP 与业务端口**的前提下安全访问私有内网资源。
 
-无需为家里的 Home Assistant、Vaultwarden、NAS 或路由器后台逐一做端口映射，只需对外保留唯一一个经过 TLS 加密与 Token 校验的 `S5Tunnel Server` 入口。在自己电脑上运行 `S5Tunnel Client`（或单文件 Windows 托盘程序 `S5Tunnel GUI`）并配置内置 `PROXY` / `PAC`，即可直接按原生内网 IP 或内网域名访问家中全部服务。
+只需对外保留一个经 TLS 加密与 Token 认证的 `S5Tunnel Server` 入口，即可在客户端通过代理或 `PAC` 按原生内网 IP 和域名直接访问内网服务。
 
 ---
 
 ## 适用场景
 
-1. **家庭内网安全访问**：远程安全访问家中的 Vaultwarden、Home Assistant（`8123`）、NAS 管理后台（`5000`/`443`）、软路由/路由器后台或内网摄像头，无需把敏感登录后台直接挂到公网。
-2. **办公/实验室私网接入**：通过单一加密入口访问内网代码仓库、构建面板、数据库或测试环境。
-3. **小型公司与分支机构单向内网接入**：在分支办公室部署一台 Linux 主机或 OpenWrt 路由器作为旁路网关，办公室内终端（PC、手机、收银/扫码设备）**无需安装任何客户端**，即可按总部内网 IP 或域名安全访问总部 ERP、OA、财务系统或私有 Git；连接严格单向（分支 → 总部），总部侧不会路由进分支局域网。
-4. **替代逐端口映射的统一入口**：用一条加密隧道代替零散的端口转发规则，将公网暴露面收敛到单个高安全端口。
+1. **家庭内网安全访问**：远程访问家中 NAS、软路由或智能家居后台，无需将登录页面直接暴露到公网。
+2. **办公与实验室私网接入**：通过统一加密入口访问内网代码仓库、构建面板、数据库或测试环境。
+3. **分支机构单向内网接入**：在分支办公室部署一台 Linux 主机或 OpenWrt 路由器作为旁路网关，办公终端无需安装任何客户端即可单向访问总部内网资源。
 
 ---
 
@@ -21,29 +20,37 @@ S5Tunnel 是基于 Go 标准库实现（零第三方依赖）的轻量级加密�
 
 - **零内网端口暴露**：对外仅开放单一加密入口，不暴露内网 IP 与业务端口。
 - **标准 TLS 与访问控制**：全链路标准 TLS 加密与 Token 动态认证，拒绝未授权探测。
-- **端口 SNI 复用**：支持在同一端口按 TLS SNI 共存隧道与本机站点，无需前置 Nginx。
+- **端口 SNI 复用**：支持在同一端口按 TLS SNI 共存隧道与本机站点。
 - **单端口混合代理与 PAC 分流**：同一本地端口提供 SOCKS5、HTTP/HTTPS 代理及 PAC 自动分流。
+- **多服务端节点**：支持配置多个服务端节点，按规则与优先级自动选路。
 - **静态本地端口转发**：将远端内网端口映射为本机固定端口，兼容不支持代理的客户端。
 - **透明旁路网关与 OpenWrt 插件**：提供 Linux 旁路网关脚本与 OpenWrt LuCI 插件，无需终端安装客户端。
-- **轻量跨平台**：纯 Go 标准库零依赖，支持 Linux / Windows / macOS、Docker 及 Windows 托盘程序。
+- **轻量跨平台**：纯 Go 标准库零依赖，支持 Linux、Windows、macOS、Docker 及 Windows 托盘程序。
 
 ---
 
 ## 快速使用
 
-S5Tunnel 包含三个独立程序：**S5Tunnel Server**（`s5ts`）、**S5Tunnel Client**（`s5tc`）以及 Windows 托盘程序 **S5Tunnel GUI**（`s5tc-gui.exe`）。
+S5Tunnel 包含三个程序：**S5Tunnel Server**（`s5ts`）、**S5Tunnel Client**（`s5tc`）以及 Windows 托盘程序 **S5Tunnel GUI**（`s5tc-gui.exe`）。
 
-### 1. S5Tunnel Server（`s5ts`）
+### 1. S5Tunnel Server
 
-编写 `s5ts.ini`：
+编写 `s5ts.ini`，完整选项见 [conf/s5ts.ini](conf/s5ts.ini)：
 
 ```ini
 [common]
 bind_addr = 0.0.0.0
 bind_port = 3017
+# bind_sni = s5t.yourdomain.com     # 可选：服务端 SNI
 token = your_secure_token
-# tls_cert_file = ./server.crt
+# tls_cert_file = ./server.crt      # 可选：自定义 TLS 证书，未配则自动生成自签证书
 # tls_key_file = ./server.key
+
+# 可选：同端口静态 SNI 转发，不支持单独指定 bind_addr/bind_port
+# [forward.web]
+# bind_sni = www.example.com
+# target_addr = 127.0.0.1
+# target_port = 8443
 ```
 
 启动服务端：
@@ -52,50 +59,51 @@ token = your_secure_token
 ./s5ts -c ./s5ts.ini
 ```
 
-### 2. S5Tunnel Client（`s5tc` / `s5tc-gui`）
+### 2. S5Tunnel Client
 
-编写 `s5tc.ini`：
+编写 `s5tc.ini`，完整选项见 [conf/s5tc.ini](conf/s5tc.ini)：
 
 ```ini
 [common]
-server_addr = your.domain.or.ip
+server_addr = home.yourdomain.com
 server_port = 3017
+# server_sni = s5t.yourdomain.com   # 可选：TLS 握手 SNI，留空跟随 server_addr
 token = your_secure_token
+# tls_verify = true                 # 可选：校验证书，默认 false
 local_addr = 127.0.0.1
 local_port = 1080
+
+# 可选：多服务端节点，可按规则与优先级自动选路
+# [server.office]
+# server_addr = office.example.com
+# server_port = 443
+# token = office_token
+# priority = 20
+
+# 可选：静态本地端口转发
+# [forward.mysql]
+# local_addr = 127.0.0.1
+# local_port = 13306
+# remote_addr = 192.168.1.100
+# remote_port = 3306
 ```
 
-- **S5Tunnel Client（命令行）**：
-  ```bash
-  ./s5tc -c ./s5tc.ini
-  ```
-  同端口同时提供 SOCKS4/SOCKS5、HTTP/HTTPS 代理与 PAC 地址（`http://127.0.0.1:1080/pac`、`/pac/local`、`/pac/server`，规则文件见 [conf/pac.ini](conf/pac.ini)）。
-
-- **S5Tunnel GUI（`s5tc-gui.exe`）**：
-  将 `s5tc-gui.exe` 与 `s5tc.ini`（以及可选的 `pac.ini`）放在同一目录下双击运行，右键托盘图标即可切换代理模式。
+- **命令行**：执行 `./s5tc -c ./s5tc.ini`，同一端口提供 SOCKS4/SOCKS5、HTTP/HTTPS 代理及 PAC 地址 `http://127.0.0.1:1080/pac`、`/pac/local`、`/pac/server`。
+- **Windows 托盘**：将 `s5tc-gui.exe` 与 `s5tc.ini` 放在同一目录双击运行，右键托盘图标即可切换模式与管理节点。
+- **PAC 分流规则**：可在服务端和/或客户端配置目录放置 `pac.ini`，示例见 [conf/pac.ini](conf/pac.ini)。支持 `[default]`、`[proxy]`、`[direct]` 三段，本地规则优先于服务端规则，且离线节点恢复或本地文件更新后可自动同步生效。
 
 ### 3. Docker 部署
 
-`S5Tunnel Server` 与 `S5Tunnel Client` 均提供了独立的轻量容器镜像（发布至 `ghcr.io` 与 Docker Hub），容器内统一约定配置目录为 `/etc/s5tunnel/`：
+服务端与客户端均提供容器镜像，容器内约定配置目录为 `/etc/s5tunnel/`：
 
-#### S5Tunnel Server（`s5ts`）
 ```bash
-# 将宿主机配置目录（包含 s5ts.ini 及可选的 pac.ini）挂载至容器 /etc/s5tunnel
-docker run -d \
-  --name s5ts \
-  --restart always \
-  --network host \
+# 服务端
+docker run -d --name s5ts --restart always --network host \
   -v /path/to/conf:/etc/s5tunnel \
   ghcr.io/eoasmxd/s5ts:latest
-```
 
-#### S5Tunnel Client（`s5tc`）
-```bash
-# 将宿主机配置目录（包含 s5tc.ini 及可选的 pac.ini）挂载至容器 /etc/s5tunnel
-docker run -d \
-  --name s5tc \
-  --restart always \
-  --network host \
+# 客户端
+docker run -d --name s5tc --restart always --network host \
   -v /path/to/conf:/etc/s5tunnel \
   ghcr.io/eoasmxd/s5tc:latest
 ```
@@ -104,27 +112,12 @@ docker run -d \
 
 ## 最佳实践
 
-### 1. 有公网 IP（IPv4/IPv6 + DDNS）— 单入口安全访问家中 HA / NAS
+### 1. 有公网 IP 访问家庭内网
 
-当家庭宽带拥有公网 IP 时（动态 IP 可搭配 DDNS 域名），**在路由器或宿主机上只开放 `S5Tunnel Server` 这一个端口（如 `3017`）**，Home Assistant（`8123`）、NAS（`5000`）、路由器后台等一律不对外做端口映射。
+家庭宽带拥有公网 IP 或 IPv6 时，路由器上仅开放 `S5Tunnel Server` 这一个端口即可，内网业务端口无需对外映射。
 
-1. **家中 `S5Tunnel Server` 配置（`s5ts.ini`）**（部署在家里 NAS、软路由或 Docker 容器中）：
-   ```ini
-   [common]
-   bind_addr = 0.0.0.0
-   bind_port = 3017
-   token = your_strong_s5t_token
-   ```
-2. **随身电脑 `S5Tunnel Client` 配置（`s5tc.ini`）**：
-   ```ini
-   [common]
-   server_addr = home.yourdomain.com
-   server_port = 3017
-   token = your_strong_s5t_token
-   local_addr = 127.0.0.1
-   local_port = 1080
-   ```
-3. **集中或本地 PAC 规则（`pac.ini`）**（可直接把 `pac.ini` 放在服务端 `s5ts.ini` 同目录统一维护下发 `[proxy]` 规则，也可在随身电脑 `s5tc.ini` 同目录放一份本地 `pac.ini` 用于补充排除规则或本地 `[default]` 策略）：
+1. 参照“快速使用”启动家中 `S5Tunnel Server` 与随身电脑 `S5Tunnel Client`。
+2. 在服务端或客户端配置目录放置 `pac.ini`，填入家中内网网段与域名：
    ```ini
    [proxy]
    192.168.1.0/24
@@ -132,66 +125,37 @@ docker run -d \
    lan
 
    [direct]
-   # 可选：当外部所在局域网与家中网段冲突时，在客户端本地排除冲突路由器 IP
+   # 可选：当前所在外部局域网网段冲突时排除指定 IP
    # 192.168.1.1
    ```
-   *（规则示例见 [conf/pac.ini](conf/pac.ini)，按自家实际网段与内网域名调整即可。）*
+3. **电脑端启用 PAC 模式**：Windows 双击 `s5tc-gui.exe` 默认即为 PAC 模式；macOS/Linux 在系统网络设置中将自动代理地址设为 `http://127.0.0.1:1080/pac`。推荐使用 PAC 模式而非全局模式，既节省家中上行带宽，也可避免 Windows 全局模式默认绕过内网 IP 导致无法访问。
 
-4. **电脑端配置内置 PROXY / PAC**：
-   - **Windows**：将 `S5Tunnel GUI`（`s5tc-gui.exe`）与 `s5tc.ini`（以及可选的 `pac.ini`）放在同一目录双击运行，默认启用 **PAC 模式**（自动融合服务端与本地规则）。
-   - **macOS / Linux 桌面**：启动 `S5Tunnel Client`（`./s5tc -c ./s5tc.ini`）后，在系统网络设置中将“自动代理配置（PAC）”地址设为 `http://127.0.0.1:1080/pac`（或 `/pac/local`、`/pac/server`）。
-   - **为什么推荐 PAC 模式而不是全局模式？** 除了避免日常上网占用家中宽带上行带宽外，Windows 的 **全局模式** 默认会绕过 `192.168.*`、`10.*`、`172.16.*`～`172.31.*` 与 `<local>`，导致内网 IP 无法进入隧道；而 **PAC 模式** 可以精准分流家中内网网段与内网短域名。
+### 2. 无公网 IP 配合 [L4Tunnel](https://github.com/eoasmxd/l4tunnel) 访问内网
 
-5. **访问效果**：在外网电脑浏览器中直接输入 `http://192.168.1.100:8123`（Home Assistant）或 `http://192.168.1.10:5000`（NAS），即可像在家中局域网一样直接访问。
+处于运营商大内网时，只需让家中 `S5Tunnel Server` 监听回环地址，再用 `L4Tunnel` 将这唯一加密端口映射到公网 VPS：
 
-### 2. 无公网 IP（宽带大内网 / CGNAT）— 配合 [L4Tunnel](https://github.com/eoasmxd/l4tunnel) 暴露 S5Tunnel 进入内网
-
-如果家庭宽带处于运营商大内网（无公网 IP），无需在穿透工具里为 HA、Vaultwarden、NAS、路由器后台等每个服务逐一配置映射规则，更不必把业务登录页直接挂在公网 VPS 端口上。**只需让家里的 `S5Tunnel Server` 监听本地回环，再用 [L4Tunnel](https://github.com/eoasmxd/l4tunnel) 将这唯一一个加密端口暴露到公网 VPS**：
-
-1. **家中 `S5Tunnel Server` 配置（`s5ts.ini`）**（仅监听本机回环，不对外直接暴露）：
+1. 家中 `s5ts.ini` 改为仅监听本机回环：
    ```ini
    [common]
    bind_addr = 127.0.0.1
    bind_port = 3017
    token = your_strong_s5t_token
    ```
-2. **公网 VPS 的 `L4Tunnel Server` 配置（`l4ts.ini`）**（接收家中内网的反向控制连接）：
+2. 在公网 VPS 启动 `L4Tunnel Server` 监听控制端口如 `3007`，家中 `L4Tunnel Client` 仅配置一条转发：
    ```ini
-   [common]
-   bind_addr = 0.0.0.0
-   bind_port = 3007
-   token = your_strong_l4t_token
-   ```
-3. **家中 `L4Tunnel Client` 配置（`l4tc.ini`）**（仅将本地 `S5Tunnel Server` 单端口映射至公网 VPS 的 `3017` 端口）：
-   ```ini
-   [common]
-   server_addr = your.vps.ip
-   server_port = 3007
-   token = your_strong_l4t_token
-
    [s5tunnel]
    local_ip = 127.0.0.1
    local_port = 3017
    remote_port = 3017
    ```
-4. **随身电脑 `S5Tunnel Client` 配置（`s5tc.ini`）**（连接公网 VPS 暴露出来的 `S5Tunnel Server` 入口，配合实践 1 中的 `pac.ini`）：
-   ```ini
-   [common]
-   server_addr = your.vps.ip
-   server_port = 3017
-   token = your_strong_s5t_token
-   local_addr = 127.0.0.1
-   local_port = 1080
-   ```
+3. 随身电脑 `s5tc.ini` 指向公网 VPS 的 `3017` 端口并配合实践 1 的 `pac.ini` 使用即可。
 
-公网 VPS 的 `3017` 端口对外只暴露经过标准 TLS 加密与 Token 认证的 `S5Tunnel Server` 单一入口，不裸露任何内网 IP 与业务端口，只需一条穿透配置即可安全访问家中整个局域网。
+### 3. 单端口 SNI 复用
 
-### 3. 单端口复用 — 在公网 443 端口复用 S5Tunnel、L4Tunnel 与网站
+支持在同一端口按 TLS SNI 复用多种服务，可配置多个域名与至多一个无 SNI 兜底，以下以 `443` 端口为例：
 
-无需额外安装 Nginx，即可直接在 `443` 端口按 TLS SNI 复用多种服务，支持多个域名与至多一个无 SNI 兜底。
-
-1. **有公网 IP（直接由 `s5ts` 复用 `443`）**
-   - 服务端 `s5ts.ini` 监听 `443` 并指定 `bind_sni`，可选配置 `[forward.*]` 将未匹配流量兜底转给本机站点（如 `8443`）：
+1. **有公网 IP 直接复用**
+   - 服务端 `s5ts.ini` 监听 `443` 并指定 `bind_sni`，可选用 `[forward.*]` 将未匹配流量兜底转给本机站点：
      ```ini
      [common]
      bind_addr = 0.0.0.0
@@ -199,147 +163,57 @@ docker run -d \
      bind_sni = s5t.yourdomain.com
      token = your_strong_s5t_token
 
-     # 可选：兜底转给本机 Web 服务
      [forward.web]
      target_addr = 127.0.0.1
      target_port = 8443
      ```
-     留空 `bind_sni` 时 `s5ts` 作为兜底，仍可搭配带 `bind_sni` 的 `[forward.*]` 规则使用。
-   - 客户端 `s5tc.ini` 连接 `443`（通过 IP 或未注册域名连接时可显式设置 `server_sni`）：
-     ```ini
-     [common]
-     server_addr = s5t.yourdomain.com
-     server_port = 443
-     # server_sni = s5t.yourdomain.com
-     token = your_strong_s5t_token
-     local_addr = 127.0.0.1
-     local_port = 1080
-     ```
+     留空 `bind_sni` 时 `S5Tunnel Server` 作为兜底，仍可搭配带 `bind_sni` 的 `[forward.*]` 规则使用。
+   - 客户端 `s5tc.ini` 连接 `443`；若通过 IP 或未注册域名连接，可显式设置 `server_sni`。
 
-2. **无公网 IP（搭配 [L4Tunnel](https://github.com/eoasmxd/l4tunnel) 内置端口 SNI 复用）**
-   - 公网 VPS 的 `l4ts.ini` 监听 `443` 并设置 `bind_sni = l4t.yourdomain.com`，需要同时托管本机站点时再加 `[forward.web]` 兜底；
-   - 家中 `s5ts.ini` 监听 `127.0.0.1:3017`，家中 `l4tc.ini` 连公网 `443` 并配置 `remote_port = 443`、`remote_sni = s5t.yourdomain.com` 将本地 `3017` 直接复用至公网 `443`；
-   - 随身电脑 `s5tc.ini` 通过 `s5t.yourdomain.com:443` 连接即可。
+2. **无公网 IP 配合 L4Tunnel 复用**
+   - 公网 VPS 的 `L4Tunnel Server` 监听 `443` 并设置 `bind_sni = l4t.yourdomain.com`，如需托管本机站点再添加 `[forward.web]` 兜底；
+   - 家中 `s5ts.ini` 监听 `127.0.0.1:3017`，家中 `L4Tunnel Client` 连接公网 `443` 并设置 `remote_port = 443`、`remote_sni = s5t.yourdomain.com`；
+   - 随身电脑 `S5Tunnel Client` 连接 `s5t.yourdomain.com:443` 即可。
 
 3. **配合 Nginx 使用（可选）**
-   - 若公网 `443` 已由 Nginx 托管，将 `s5ts`（或 `l4ts`）设为监听本地回环端口，在 Nginx `stream` 中开启 `ssl_preread` 按域名透传至对应回环端口，客户端仍连接公网 `443` 即可。
+   - 若公网 `443` 已由 Nginx 托管，将 `S5Tunnel Server` 或 `L4Tunnel Server` 设为监听本地回环端口，在 Nginx `stream` 中开启 `ssl_preread` 按域名透传至对应端口，客户端仍连接公网 `443`。
 
-### 4. 分支机构单向内网接入 — Linux / OpenWrt 旁路网关访问总部 ERP / OA
+### 4. 分支机构单向内网接入
 
-面向小型公司或异地分支办公室场景：**无需部署复杂的双向三层 VPN 或商业 SD-WAN，也无需在每台员工电脑上安装客户端**。只需在总部部署单一 `S5Tunnel Server`，在分支局域网放置一台普通 Linux 主机或 OpenWrt 路由器作为旁路网关，即可让分支全员安全访问总部内网 ERP、OA、财务系统或内部代码库：
+在分支办公室部署一台 Linux 主机或 OpenWrt 路由器作为旁路网关，即可让分支全员无客户端单向访问总部内网：
 
 ```text
-分支终端 (192.168.10.x) ─► 分支旁路网关 (S5Tunnel Client :1081) ══TLS══► 总部 S5Tunnel Server (:3017) ─► 总部 ERP/OA (10.10.0.0/16)
-      └─ 日常公网流量 ─────────────────────────────────────────────────────────────────────► 分支宽带直连出网
+分支终端 ─► 分支旁路网关 (S5Tunnel Client :1081) ══TLS══► 总部 S5Tunnel Server (:3017) ─► 总部内网
+   └─ 日常公网流量 ───────────────────────────────────────────────────────────────────► 分支宽带直连
 ```
 
-1. **总部 `S5Tunnel Server`（`s5ts.ini`）**（部署在总部公网入口或经 `L4Tunnel`/Nginx 443 复用暴露）：
-   ```ini
-   [common]
-   bind_addr = 0.0.0.0
-   bind_port = 3017
-   token = your_strong_s5t_token
-   ```
-2. **分支旁路网关 `S5Tunnel Client`（`s5tc.ini`）**（`redir_addr` 必须为 `0.0.0.0`）：
-   ```ini
-   [common]
-   server_addr = hq.yourcompany.com
-   server_port = 3017
-   token = your_strong_s5t_token
-   redir_addr = 0.0.0.0
-   redir_port = 1081
-   ```
-3. **仅路由总部私网段（`subnet` 模式）**：
-   - 将分流模式设为 **`subnet`**，仅填总部内网网段（例如 `10.10.0.0/16`），员工日常外网流量直接在分支本地出网，不占用总部宽带，且总部侧无法反向进入分支局域网。
-   - 若总部 ERP / OA 使用内部私有域名（如 `erp.corp.local`），可在 OpenWrt 插件开启 **DNS2SOCKS** 并把上游 DNS 设为总部内网 DNS（如 `10.10.0.53:53`），配合 `DHCP/DNS` 仅将该私有域转发给本地 `127.0.0.1#5335`。
+- 分支旁路网关 `s5tc.ini` 配置 `redir_addr = 0.0.0.0`、`redir_port = 1081`，分流模式选 `subnet` 并仅填总部网段，日常外网流量不占用总部宽带；
+- 如需解析总部内部私有域名，可在 OpenWrt 插件启用 DNS2SOCKS 指向总部内网 DNS。
 
-详细拓扑、内核路由参数、防火墙规则及 LuCI 插件安装说明请参见：
-- Linux 旁路网关部署指南：[docs/gateway.zh.md](docs/gateway.zh.md)
-- OpenWrt / LuCI 插件使用指南：[docs/openwrt.zh.md](docs/openwrt.zh.md)
-
----
-
-## 配置文件说明
-
-### S5Tunnel Server ([conf/s5ts.ini](conf/s5ts.ini))
-
-```ini
-[common]
-bind_addr = 0.0.0.0
-bind_port = 3017
-# bind_sni = s5t.example.com
-token = 12345678
-# tls_cert_file = ./server.crt
-# tls_key_file = ./server.key
-
-# 可选：同端口静态 SNI 转发，不支持单独指定 bind_addr/bind_port
-# [forward.web]
-# bind_sni = www.example.com,*.web.example.com
-# target_addr = 127.0.0.1
-# target_port = 8443
-```
-
-### S5Tunnel Client ([conf/s5tc.ini](conf/s5tc.ini))
-
-```ini
-[common]
-server_addr = 127.0.0.1
-server_port = 3017
-# server_sni = s5t.example.com
-token = 12345678
-# tls_verify = true
-local_addr = 127.0.0.1
-local_port = 1080
-# Linux 透明代理（配合 iptables/nftables REDIRECT，仅 Linux 有效）
-# redir_addr = 0.0.0.0
-# redir_port = 1081
-
-# 静态本地端口转发（可选，支持配置多条；未指定 server 时按在线节点规则与优先级自动选路）
-# [forward.mysql]
-# local_addr = 127.0.0.1
-# local_port = 13306
-# remote_addr = 192.168.1.100
-# remote_port = 3306
-# server = default
-```
-
-### PAC 分流规则 ([conf/pac.ini](conf/pac.ini))
-
-`pac.ini` 采用简洁的多行分段格式，可放置在服务端 `s5ts.ini` 同目录（客户端启动时拉取一次）和/或客户端 `s5tc.ini` 同目录：
-- `[default]`：可选 `action = direct`（默认）或 `action = proxy`（未命中时的默认策略，仅客户端本地生效）。
-- `[proxy]`：走 S5Tunnel 隧道的列表，每行一条（自动识别单 IP、IPv4 CIDR 网段与域名）。
-- `[direct]`：直连例外列表，每行一条，同侧内优先级高于 `[proxy]`（本地规则整体优先于服务端规则）。
-- 客户端本地提供 3 个端点：`/pac`（本地与服务端融合）、`/pac/local`（纯本地）、`/pac/server`（纯服务端）。
+详细部署与防火墙配置请参见：[Linux 旁路网关指南](docs/gateway.zh.md)、[OpenWrt / LuCI 插件指南](docs/openwrt.zh.md)。
 
 ---
 
 ## 构建与编译
 
-本项目采用纯 Go 标准库实现，零第三方依赖：
-
-### 1. 原生 Go 编译（推荐，全平台通用）
+### 1. 原生 Go 编译
 
 ```bash
-go build -o s5ts ./cmd/s5ts
-go build -o s5tc ./cmd/s5tc
-# Windows 无控制台窗口托盘客户端
-GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -H=windowsgui" -o s5tc-gui.exe ./cmd/s5tc-gui
+go build -ldflags "-s -w" -o bin/s5ts ./cmd/s5ts
+go build -ldflags "-s -w" -o bin/s5tc ./cmd/s5tc
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -H=windowsgui" -o bin/s5tc-gui.exe ./cmd/s5tc-gui
 ```
 
-### 2. 使用 Makefile 编译
+### 2. 使用 Makefile
 
 ```bash
-# 本地编译
-make
-
-# 全平台交叉编译与打包（含 Linux 旁路网关脚本与 OpenWrt 主流架构 .ipk）
-make release
-
-# 仅编译打包 OpenWrt LuCI 插件（x86_64 / aarch64_generic / mipsel_24kc）
-make openwrt
+make          # 本地编译服务端与客户端
+make gui      # 编译 Windows 托盘客户端
+make release  # 全平台交叉编译与打包
+make openwrt  # 仅编译打包 OpenWrt LuCI 插件
 ```
 
-### 3. 本地手工构建 Docker 镜像
+### 3. 本地构建 Docker 镜像
 
 ```bash
 docker build -f docker/Dockerfile.server -t s5ts .
@@ -350,4 +224,4 @@ docker build -f docker/Dockerfile.client -t s5tc .
 
 ## 开源协议
 
-本项目采用 MIT License 协议开源，详情参见 [LICENSE](LICENSE) 文件。
+本项目采用 MIT License 协议开源，详见 [LICENSE](LICENSE)。
