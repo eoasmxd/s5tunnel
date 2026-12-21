@@ -1,4 +1,5 @@
 local nixio = require "nixio"
+local http = require "luci.http"
 
 local config_map, main_section, server_section, option
 local enabled_option, local_enabled_option, redir_enabled_option, lan_if_option, dns_enabled_option, dns_upstream_option
@@ -6,6 +7,20 @@ local server_enabled_opt, server_name_opt, server_addr_opt
 
 local function trim(value)
 	return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function is_adding_section(section_type)
+	local prefix = "cbi.cts." .. config_map.config .. "." .. section_type
+	if http.formvalue(prefix) ~= nil then
+		return true
+	end
+	local entries = http.formvaluetable(prefix)
+	return type(entries) == "table" and next(entries) ~= nil
+end
+
+local function is_removing_section(section_id)
+	local key = "cbi.rts." .. config_map.config .. "." .. section_id
+	return http.formvalue(key) ~= nil or http.formvalue(key .. ".x") ~= nil
 end
 
 local function parse_probe_interval_seconds(value)
@@ -227,20 +242,25 @@ enabled_option = main_section:option(Flag, "enabled", translate("Enable"))
 enabled_option.default = "0"
 enabled_option.rmempty = false
 function enabled_option.validate(self, value, section)
-	if value == "1" then
+	if value == "1" and not is_adding_section("server") then
 		local has_active = false
 		for _, srv_sec in ipairs(server_section:cfgsections() or {}) do
-			local srv_addr = server_addr_opt:formvalue(srv_sec)
-			local srv_enabled
-			if srv_addr ~= nil then
-				srv_enabled = server_enabled_opt:formvalue(srv_sec)
-			else
-				srv_addr = server_addr_opt:cfgvalue(srv_sec)
-				srv_enabled = server_enabled_opt:cfgvalue(srv_sec)
-			end
-			if tostring(srv_enabled or "") == "1" and trim(tostring(srv_addr or "")) ~= "" then
-				has_active = true
-				break
+			if not is_removing_section(srv_sec) then
+				local srv_addr = server_addr_opt:formvalue(srv_sec)
+				local srv_enabled
+				if srv_addr ~= nil then
+					srv_enabled = server_enabled_opt:formvalue(srv_sec)
+				else
+					srv_addr = server_addr_opt:cfgvalue(srv_sec)
+					srv_enabled = server_enabled_opt:cfgvalue(srv_sec)
+					if srv_enabled == nil then
+						srv_enabled = server_enabled_opt.default
+					end
+				end
+				if tostring(srv_enabled or "") == "1" and trim(tostring(srv_addr or "")) ~= "" then
+					has_active = true
+					break
+				end
 			end
 		end
 		if not has_active then
@@ -380,10 +400,8 @@ dns_upstream_option.placeholder = "10.10.0.53:53"
 dns_upstream_option:depends("dns_enabled", "1")
 
 server_section = config_map:section(TypedSection, "server", translate("Servers"), translate("Configure remote S5Tunnel servers. Traffic is routed by server PAC specificity and priority (smaller value means higher priority)."))
-server_section.template = "cbi/tblsection"
 server_section.anonymous = true
 server_section.addremove = true
-server_section.sortable = true
 
 server_enabled_opt = server_section:option(Flag, "enabled", translate("Enable"))
 server_enabled_opt.default = "1"
@@ -397,7 +415,7 @@ function server_name_opt.validate(self, value, section)
 		return nil, translate("Server name cannot be empty or contain spaces, '/', '[', or ']'.")
 	end
 	for _, other_section in ipairs(server_section:cfgsections() or {}) do
-		if other_section ~= section then
+		if other_section ~= section and not is_removing_section(other_section) then
 			local other_name = self:formvalue(other_section)
 			if other_name == nil then
 				other_name = self:cfgvalue(other_section)
