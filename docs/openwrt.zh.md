@@ -42,7 +42,7 @@ opkg remove luci-app-s5tunnel
 在 **服务端列表** 中点击添加并填写（支持多节点，按 PAC 匹配精确度与优先级选路）：
 - **启用**：勾选开启
 - **名称**：节点标识，不可重复
-- **服务端地址**：填写总部 `S5Tunnel Server` 的域名或 IP，如 `hq.yourcompany.com`
+- **服务端地址**：填写总部 `S5Tunnel Server` 的域名或 IP，如 `hq.example.com`
 - **服务端端口**：例如 `3017`
 - **TLS SNI（可选）**：单独指定 TLS 握手 SNI 主机名，留空跟随服务端地址
 - **连接密码**：与总部 `s5ts.ini` 中 `token` 一致
@@ -64,7 +64,7 @@ opkg remove luci-app-s5tunnel
 1. 在 S5Tunnel 页面同时勾选 **启用本地混合代理** 与 **启用 DNS2SOCKS**，保持监听端口 `5335`，**上游 DNS 服务器** 填写总部内网 DNS，如 `10.10.0.53:53`。
 2. 在 OpenWrt **`网络 -> DHCP/DNS -> 常规设置 -> DNS 转发`** 添加总部私有域规则：
    ```text
-   /corp.local/127.0.0.1#5335
+   /corp.internal/127.0.0.1#5335
    ```
    若服务端地址使用域名，请确保该域名仍走本地直连 DNS，避免启动阶段解析死锁。
 

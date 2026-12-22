@@ -42,7 +42,7 @@ Open **`Services -> S5Tunnel`** in LuCI (supports English and Simplified Chinese
 Add one or more entries under **Servers** (routed by PAC specificity and priority):
 - **Enable**: Toggle on
 - **Name**: Unique server identifier
-- **Server Address**: HQ `S5Tunnel Server` domain or IP, e.g. `hq.yourcompany.com`
+- **Server Address**: HQ `S5Tunnel Server` domain or IP, e.g. `hq.example.com`
 - **Server Port**: e.g. `3017`
 - **Server SNI (optional)**: Explicit TLS SNI hostname; defaults to Server Address when empty
 - **Token**: Matching `token` in HQ `s5ts.ini`
@@ -64,7 +64,7 @@ Add one or more entries under **Servers** (routed by PAC specificity and priorit
 1. Enable both **Enable Local Proxy** and **Enable DNS2SOCKS**, keep listen port `5335`, and set **Upstream DNS Server** to HQ internal DNS, e.g. `10.10.0.53:53`.
 2. In OpenWrt **`Network -> DHCP and DNS -> General Settings -> DNS forwardings`**, add:
    ```text
-   /corp.local/127.0.0.1#5335
+   /corp.internal/127.0.0.1#5335
    ```
    If the server address is a domain name, keep that domain resolving via direct local DNS to avoid startup deadlock.
 

@@ -41,7 +41,7 @@ Create `s5ts.ini` (see [conf/s5ts.ini](conf/s5ts.ini) for all options):
 [common]
 bind_addr = 0.0.0.0
 bind_port = 3017
-# bind_sni = s5t.yourdomain.com     # Optional: server SNI
+# bind_sni = s5t.example.com     # Optional: server SNI
 token = your_secure_token
 # tls_cert_file = ./server.crt      # Optional: custom TLS cert; auto-generates self-signed if unset
 # tls_key_file = ./server.key
@@ -65,9 +65,9 @@ Create `s5tc.ini` (see [conf/s5tc.ini](conf/s5tc.ini) for all options):
 
 ```ini
 [common]
-server_addr = home.yourdomain.com
+server_addr = home.example.com
 server_port = 3017
-# server_sni = s5t.yourdomain.com   # Optional: TLS SNI, defaults to server_addr
+# server_sni = s5t.example.com      # Optional: TLS SNI, defaults to server_addr
 token = your_secure_token
 # tls_verify = true                 # Optional: verify server cert, default false
 local_addr = 127.0.0.1
@@ -160,7 +160,7 @@ Share a single port across multiple services by TLS SNI, supporting multiple hos
      [common]
      bind_addr = 0.0.0.0
      bind_port = 443
-     bind_sni = s5t.yourdomain.com
+     bind_sni = s5t.example.com
      token = your_strong_s5t_token
 
      [forward.web]
@@ -171,9 +171,9 @@ Share a single port across multiple services by TLS SNI, supporting multiple hos
    - Connect `s5tc.ini` to `443`; set `server_sni` explicitly when connecting by IP or an unregistered hostname.
 
 2. **Without a Public IP (with L4Tunnel)**
-   - Run `L4Tunnel Server` on public VPS port `443` with `bind_sni = l4t.yourdomain.com`, adding `[forward.web]` if you also host a local site;
-   - Run home `S5Tunnel Server` on `127.0.0.1:3017`, and configure home `L4Tunnel Client` to connect to `443` with `remote_port = 443` and `remote_sni = s5t.yourdomain.com`;
-   - Connect your laptop `S5Tunnel Client` to `s5t.yourdomain.com:443`.
+   - Run `L4Tunnel Server` on public VPS port `443` with `bind_sni = l4t.example.com`, adding `[forward.web]` if you also host a local site;
+   - Run home `S5Tunnel Server` on `127.0.0.1:3017`, and configure home `L4Tunnel Client` to connect to `443` with `remote_port = 443` and `remote_sni = s5t.example.com`;
+   - Connect your laptop `S5Tunnel Client` to `s5t.example.com:443`.
 
 3. **Using with Nginx (Optional)**
    - If port `443` is already managed by Nginx, run `S5Tunnel Server` or `L4Tunnel Server` on a loopback port, enable `ssl_preread` in Nginx `stream` to pass traffic by hostname, and connect clients to public `443`.
