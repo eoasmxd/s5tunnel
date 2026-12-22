@@ -13,7 +13,7 @@
 - **分支局域网段**：`192.168.10.0/24`
 - **分支主路由**：`192.168.10.1`（继续负责拨号、DHCP 与无线 AP）
 - **Linux 旁路网关**：`192.168.10.2`（静态 IP，默认网关指向 `192.168.10.1`）
-- **总部 `S5Tunnel Server`**：`hq.yourcompany.com:3017`
+- **总部 `S5Tunnel Server`**：`hq.example.com:3017`
 - **总部内网网段**：`10.10.0.0/16`
 
 ```mermaid
@@ -67,7 +67,7 @@ chmod 755 /etc/s5tunnel/*.sh
 
 ```ini
 [common]
-server_addr = hq.yourcompany.com
+server_addr = hq.example.com
 server_port = 3017
 # server_sni = s5t.example.com     # 可选：TLS 握手 SNI
 token = your_token_here

@@ -13,7 +13,7 @@ The examples below use a single NIC named `eth0`; replace it with your actual in
 - **Branch LAN Subnet**: `192.168.10.0/24`
 - **Branch Main Router**: `192.168.10.1` (continues handling WAN, DHCP, and Wi-Fi)
 - **Linux Bypass Gateway**: `192.168.10.2` (static IP, default gateway `192.168.10.1`)
-- **HQ `S5Tunnel Server`**: `hq.yourcompany.com:3017`
+- **HQ `S5Tunnel Server`**: `hq.example.com:3017`
 - **HQ Private Subnets**: `10.10.0.0/16`
 
 ```mermaid
@@ -67,7 +67,7 @@ Create `/etc/s5tunnel/s5tc.ini` and restrict permissions:
 
 ```ini
 [common]
-server_addr = hq.yourcompany.com
+server_addr = hq.example.com
 server_port = 3017
 # server_sni = s5t.example.com     # Optional: TLS SNI hostname
 token = your_token_here

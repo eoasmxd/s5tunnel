@@ -41,7 +41,7 @@ S5Tunnel 包含三个程序：**S5Tunnel Server**（`s5ts`）、**S5Tunnel Clien
 [common]
 bind_addr = 0.0.0.0
 bind_port = 3017
-# bind_sni = s5t.yourdomain.com     # 可选：服务端 SNI
+# bind_sni = s5t.example.com        # 可选：服务端 SNI
 token = your_secure_token
 # tls_cert_file = ./server.crt      # 可选：自定义 TLS 证书，未配则自动生成自签证书
 # tls_key_file = ./server.key
@@ -65,9 +65,9 @@ token = your_secure_token
 
 ```ini
 [common]
-server_addr = home.yourdomain.com
+server_addr = home.example.com
 server_port = 3017
-# server_sni = s5t.yourdomain.com   # 可选：TLS 握手 SNI，留空跟随 server_addr
+# server_sni = s5t.example.com      # 可选：TLS 握手 SNI，留空跟随 server_addr
 token = your_secure_token
 # tls_verify = true                 # 可选：校验证书，默认 false
 local_addr = 127.0.0.1
@@ -160,7 +160,7 @@ docker run -d --name s5tc --restart always --network host \
      [common]
      bind_addr = 0.0.0.0
      bind_port = 443
-     bind_sni = s5t.yourdomain.com
+     bind_sni = s5t.example.com
      token = your_strong_s5t_token
 
      [forward.web]
@@ -171,9 +171,9 @@ docker run -d --name s5tc --restart always --network host \
    - 客户端 `s5tc.ini` 连接 `443`；若通过 IP 或未注册域名连接，可显式设置 `server_sni`。
 
 2. **无公网 IP 配合 L4Tunnel 复用**
-   - 公网 VPS 的 `L4Tunnel Server` 监听 `443` 并设置 `bind_sni = l4t.yourdomain.com`，如需托管本机站点再添加 `[forward.web]` 兜底；
-   - 家中 `s5ts.ini` 监听 `127.0.0.1:3017`，家中 `L4Tunnel Client` 连接公网 `443` 并设置 `remote_port = 443`、`remote_sni = s5t.yourdomain.com`；
-   - 随身电脑 `S5Tunnel Client` 连接 `s5t.yourdomain.com:443` 即可。
+   - 公网 VPS 的 `L4Tunnel Server` 监听 `443` 并设置 `bind_sni = l4t.example.com`，如需托管本机站点再添加 `[forward.web]` 兜底；
+   - 家中 `s5ts.ini` 监听 `127.0.0.1:3017`，家中 `L4Tunnel Client` 连接公网 `443` 并设置 `remote_port = 443`、`remote_sni = s5t.example.com`；
+   - 随身电脑 `S5Tunnel Client` 连接 `s5t.example.com:443` 即可。
 
 3. **配合 Nginx 使用（可选）**
    - 若公网 `443` 已由 Nginx 托管，将 `S5Tunnel Server` 或 `L4Tunnel Server` 设为监听本地回环端口，在 Nginx `stream` 中开启 `ssl_preread` 按域名透传至对应端口，客户端仍连接公网 `443`。
